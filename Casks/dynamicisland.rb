@@ -3,8 +3,8 @@
 #   brew install --cask dynamicisland
 # Update `version` and `sha256` for each release:  shasum -a 256 DynamicIsland-<version>.zip
 cask "dynamicisland" do
-  version "1.3.1"
-  sha256 "c6eb73911fe692240da3e0621ef24817515d4aca3b87abdcee339dbe5fb86171"
+  version "1.3.2"
+  sha256 "c84f3f0fd2ce6e4a1338cdfe0e3ba45020c3ea7dd6437c9c43d21ea1e271e286"
 
   url "https://github.com/gdfaler/DynamicIsland/releases/download/v#{version}/DynamicIsland-#{version}.zip"
   name "DynamicIsland"
