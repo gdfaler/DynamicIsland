@@ -3,18 +3,30 @@
 
 import AppKit
 
+/// What the sources need to run AppleScript — a protocol so tests can stand in for the real applications.
+protocol ScriptRunning: AnyObject {
+    /// `cached: false` for one-off scripts (commands carrying a position or an element key).
+    func run(_ source: String, cached: Bool, completion: @escaping (NSAppleEventDescriptor?, Int?) -> Void)
+}
+
+extension ScriptRunning {
+    func run(_ source: String, completion: @escaping (NSAppleEventDescriptor?, Int?) -> Void) {
+        run(source, cached: true, completion: completion)
+    }
+}
+
 /// Runs AppleScript off the main thread and returns the result on the main thread.
 /// It works on a single dedicated thread with a live run loop: on a plain GCD queue the app's replies
 /// sometimes don't arrive and the call hangs (that was why the island froze on a command to the player).
-final class AppleScriptRunner {
+final class AppleScriptRunner: ScriptRunning {
     private var compiled: [String: NSAppleScript] = [:]
 
     /// `code` is the AppleScript error number (nil if there's no error). −1743 = Automation not permitted.
-    func run(_ source: String, completion: @escaping (NSAppleEventDescriptor?, Int?) -> Void) {
+    func run(_ source: String, cached: Bool, completion: @escaping (NSAppleEventDescriptor?, Int?) -> Void) {
         ScriptThread.shared.async { [weak self] in
             guard let self else { return }
             let script = self.compiled[source] ?? NSAppleScript(source: source)
-            self.compiled[source] = script
+            if cached { self.compiled[source] = script }
             var error: NSDictionary?
             let result = script?.executeAndReturnError(&error)
             let code = error?[NSAppleScript.errorNumber] as? Int
@@ -88,12 +100,16 @@ final class ScriptablePlayer: MediaSource {
     var onChange: (() -> Void)?
 
     private let kind: Kind
-    private let runner = AppleScriptRunner()
+    private let runner: ScriptRunning
+    private let runningOverride: (() -> Bool)?
     private var enabled = false
     private var teardown: [() -> Void] = []
 
-    init(_ kind: Kind) {
+    /// `runner` and `isRunning` are replaced only in tests.
+    init(_ kind: Kind, runner: ScriptRunning = AppleScriptRunner(), isRunning: (() -> Bool)? = nil) {
         self.kind = kind
+        self.runner = runner
+        runningOverride = isRunning
         id = kind.bundleID
         displayName = kind.displayName
         icon = NSWorkspace.shared.urlForApplication(withBundleIdentifier: kind.bundleID)
@@ -128,7 +144,7 @@ final class ScriptablePlayer: MediaSource {
     }
 
     private var isRunning: Bool {
-        !NSRunningApplication.runningApplications(withBundleIdentifier: kind.bundleID).isEmpty
+        runningOverride?() ?? !NSRunningApplication.runningApplications(withBundleIdentifier: kind.bundleID).isEmpty
     }
 
     private func update(_ new: Track?) {
@@ -144,11 +160,21 @@ final class ScriptablePlayer: MediaSource {
             return
         }
         // Show the title from the notification instantly, then refine position and artwork from the player.
-        var quick = Track(title: title, artist: info["Artist"] as? String ?? "", album: info["Album"] as? String ?? "",
-                          duration: 0, elapsed: 0, stamp: Date(), isPlaying: state == "Playing")
-        if let track, track.id == quick.id { quick.duration = track.duration; quick.elapsed = track.position() }
-        update(quick)
+        update(Self.quickTrack(title: title, artist: info["Artist"] as? String ?? "",
+                               album: info["Album"] as? String ?? "", isPlaying: state == "Playing", previous: track))
         sync()
+    }
+
+    /// The track as far as a notification tells it. For the same track, what's already known is kept.
+    static func quickTrack(title: String, artist: String, album: String, isPlaying: Bool, previous: Track?) -> Track {
+        var quick = Track(title: title, artist: artist, album: album,
+                          duration: 0, elapsed: 0, stamp: Date(), isPlaying: isPlaying)
+        if let previous, previous.id == quick.id {
+            quick.duration = previous.duration
+            quick.elapsed = previous.position()
+            quick.artworkURL = previous.artworkURL
+        }
+        return quick
     }
 
     private func sync() {
@@ -197,7 +223,13 @@ final class ScriptablePlayer: MediaSource {
 
     private func send(_ command: String) {
         guard isRunning else { return }
-        runner.run("tell application id \"\(kind.bundleID)\" to \(command)") { _, _ in }
+        runner.run("tell application id \"\(kind.bundleID)\" to \(command)", cached: false) { [weak self] _, code in
+            guard let self else { return }
+            guard let code else { return self.sync() }
+            // The command failed: publish the real state again, so the island takes back its optimistic update.
+            if code == -1743 { self.hint = Self.automationHint(self.kind.displayName) }
+            self.onChange?()
+        }
     }
 
     private var stateScript: String {
@@ -284,8 +316,10 @@ final class BrowserSource: MediaSource {
     let displayName: String
     let icon: NSImage?
 
-    init(_ browser: Browser) {
+    init(_ browser: Browser, runner: ScriptRunning = AppleScriptRunner(), isRunning: (() -> Bool)? = nil) {
         self.browser = browser
+        self.runner = runner
+        runningOverride = isRunning
         id = browser.bundleID
         displayName = browser.name
         icon = NSWorkspace.shared.urlForApplication(withBundleIdentifier: browser.bundleID)
@@ -300,7 +334,11 @@ final class BrowserSource: MediaSource {
     // rarely when there's nothing, and very rarely when access is blocked.
     private enum Pace: TimeInterval { case playing = 2, paused = 3, idle = 8, blocked = 20 }
 
-    private let runner = AppleScriptRunner()
+    private let runner: ScriptRunning
+    private let runningOverride: (() -> Bool)?
+    /// Set when a command finishes: the next reading is published as it is, even if nothing seems to have changed,
+    /// because the island has already shown the expected outcome.
+    private var needsPublish = false
     private var timer: Timer?
     private var enabled = false
     private var pace: Pace = .idle
@@ -323,6 +361,7 @@ final class BrowserSource: MediaSource {
     func stop() {
         timer?.invalidate()
         timer = nil
+        needsPublish = false
         update(nil)
     }
 
@@ -338,10 +377,10 @@ final class BrowserSource: MediaSource {
     }
 
     private var isRunning: Bool {
-        !NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty
+        runningOverride?() ?? !NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty
     }
 
-    private func poll() {
+    func poll() {
         guard enabled else { return }
         guard isRunning else {
             hint = nil
@@ -354,7 +393,7 @@ final class BrowserSource: MediaSource {
             if let best = self.pickTrack(from: result) {
                 self.hint = nil
                 self.jsConfirmed = true
-                self.update(self.merged(best))
+                self.update(self.needsPublish ? best : Self.merged(old: self.track, new: best))
                 // While paused keep polling often — otherwise a resume in the browser wouldn't be noticed right away.
                 self.setPace(best.isPlaying ? .playing : .paused)
             } else {
@@ -373,32 +412,52 @@ final class BrowserSource: MediaSource {
         }
     }
 
-    /// Parses the list of JSON strings from the tabs and picks a playing one (or the first active one if none play).
     private func pickTrack(from result: NSAppleEventDescriptor?) -> Track? {
         guard let result, result.numberOfItems > 0 else { return nil }
-        var candidates: [Track] = []
-        for index in 1...result.numberOfItems {
-            guard let json = result.atIndex(index)?.stringValue,
-                  let data = json.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-            let title = object["t"] as? String ?? ""
-            guard !title.isEmpty else { continue }
-            candidates.append(Track(title: title, artist: object["a"] as? String ?? "",
-                                    album: object["al"] as? String ?? "",
-                                    duration: object["dur"] as? Double ?? 0, elapsed: object["cur"] as? Double ?? 0,
-                                    stamp: Date(), isPlaying: object["playing"] as? Bool ?? false,
-                                    artworkURL: object["art"] as? String ?? ""))
+        let candidates = (1...result.numberOfItems).compactMap { index in
+            result.atIndex(index)?.stringValue.flatMap(Self.parse)
         }
-        return candidates.first { $0.isPlaying } ?? candidates.first
+        return Self.choose(candidates, current: track?.elementKey ?? "")
     }
 
-    /// Keeps the previous position reference when it's the same track — otherwise the scrubber would jump each poll.
-    private func merged(_ new: Track) -> Track {
-        guard let old = track, old.id == new.id, old.isPlaying == new.isPlaying else { return new }
+    /// One tab's reply (the JSON made by `readJS`).
+    static func parse(_ json: String) -> Track? {
+        guard let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let title = object["t"] as? String ?? ""
+        guard !title.isEmpty else { return nil }
+        var track = Track(title: title, artist: object["a"] as? String ?? "", album: object["al"] as? String ?? "",
+                          duration: object["dur"] as? Double ?? 0, elapsed: object["cur"] as? Double ?? 0,
+                          stamp: Date(), isPlaying: object["playing"] as? Bool ?? false,
+                          artworkURL: object["art"] as? String ?? "")
+        track.rate = min(max(object["rate"] as? Double ?? 1, 0), 16)
+        track.elementKey = validKey(object["k"] as? String ?? "")
+        return track
+    }
+
+    /// The key comes from the page, and it ends up inside a script: only a short run of [a-z0-9] is accepted.
+    static func validKey(_ key: String) -> String {
+        let allowed = "abcdefghijklmnopqrstuvwxyz0123456789"
+        return key.count <= 32 && key.allSatisfy(allowed.contains) ? key : ""
+    }
+
+    /// Picks a playing tab (or the first active one if none play), staying with the element already shown when it
+    /// is just as good — so the island and its buttons don't wander between tabs.
+    static func choose(_ candidates: [Track], current: String) -> Track? {
+        let shown = current.isEmpty ? nil : candidates.first { $0.elementKey == current }
+        if let shown, shown.isPlaying { return shown }
+        return candidates.first { $0.isPlaying } ?? shown ?? candidates.first
+    }
+
+    /// Keeps the previous position reference while nothing but the clock moved — otherwise the scrubber would jump
+    /// each poll. A seek, a change of speed or of state takes the new reading.
+    static func merged(old: Track?, new: Track) -> Track {
+        guard let old, old.id == new.id, old.elementKey == new.elementKey,
+              old.isPlaying == new.isPlaying, old.rate == new.rate else { return new }
         var merged = new
-        let drift = abs(old.position() - new.elapsed)
-        // A big gap means a seek; otherwise keep a steady run from the previous mark.
-        if drift <= 3 {
+        let drift = abs(old.position(at: new.stamp) - new.elapsed)
+        // While paused the position doesn't move on its own, so even a small difference is a seek.
+        if drift <= (new.isPlaying ? 3 : 0.5) {
             merged.elapsed = old.elapsed
             merged.stamp = old.stamp
         }
@@ -406,10 +465,11 @@ final class BrowserSource: MediaSource {
     }
 
     private func update(_ new: Track?) {
-        // Don't treat position as a change — otherwise we'd notify every few seconds.
-        let same = new?.id == track?.id && new?.isPlaying == track?.isPlaying && new?.duration == track?.duration
+        // After `merged`, an unchanged page gives an equal track: position alone doesn't notify.
+        let publish = new != track || needsPublish
+        needsPublish = false
         track = new
-        if !same { onChange?() }
+        if publish { onChange?() }
     }
 
     /// Empty reply: either nothing really plays, or a permission is missing. Per-tab errors in the main query are
@@ -434,20 +494,27 @@ final class BrowserSource: MediaSource {
 
     // MARK: Control
 
-    func togglePlayPause() { command(controlScript(Self.toggleJS)) }
-    func next() { command(controlScript(Self.clickJS(Self.nextSelectors))) }
-    func previous() { command(controlScript(Self.clickJS(Self.prevSelectors))) }
-    func seek(to position: TimeInterval) {
-        command(controlScript("v.currentTime=\(String(format: "%.2f", position));"))
-    }
+    func togglePlayPause() { command(Self.toggleJS) }
+    func next() { command(Self.clickJS(Self.nextSelectors)) }
+    func previous() { command(Self.clickJS(Self.prevSelectors)) }
+    func seek(to position: TimeInterval) { command("v.currentTime=\(String(format: "%.2f", position));") }
     func activate() { NSRunningApplication.runningApplications(withBundleIdentifier: id).first?.activate() }
     func loadArtwork(for track: Track, completion: @escaping (NSImage?) -> Void) { completion(nil) }
 
-    private func command(_ script: String) {
-        runner.run(script) { _, _ in }
-        // The command took effect on the page — re-read quickly instead of waiting for the next poll.
-        for delay in [0.4, 1.2] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.poll() }
+    /// Sends an action to the element the island is showing, and to nothing else.
+    private func command(_ action: String) {
+        guard let key = track?.elementKey, !key.isEmpty else {
+            // Nothing addressable (e.g. a page with only mediaSession): take back the optimistic update.
+            needsPublish = true
+            return poll()
+        }
+        runner.run(controlScript(Self.controlJS(action, key: key)), cached: false) { [weak self] _, _ in
+            guard let self, self.enabled else { return }
+            self.needsPublish = true
+            // The command took effect on the page — re-read quickly instead of waiting for the next poll.
+            for delay in [0.4, 1.2] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.poll() }
+            }
         }
     }
 
@@ -461,17 +528,26 @@ final class BrowserSource: MediaSource {
         + "var d=m.duration;if(!d||!isFinite(d))d=0.001;if(d>bs){v=m;bs=d;}}"
 
     /// Reads the page state. No double quotes — so it nests inside an AppleScript string.
-    private static let readJS = "(function(){" + pickBest
+    /// The chosen element is tagged with a random key (`k`), so that commands find exactly it again.
+    static let readJS = "(function(){" + pickBest
         + "var ms=navigator.mediaSession,md=ms&&ms.metadata;if(!v&&!md)return '';"
         + "var playing=v?(!v.paused&&!v.ended):(ms&&ms.playbackState==='playing');"
         + "var cur=v?v.currentTime:0,dur=v&&isFinite(v.duration)?v.duration:0;if(!playing&&!(cur>0))return '';"
+        + "if(v&&!v.__island)v.__island=Math.random().toString(36).slice(2,12);"
         + "var art='';if(md&&md.artwork&&md.artwork.length)art=md.artwork[md.artwork.length-1].src;"
         + "var t=md&&md.title?md.title:document.title;"
         + "return JSON.stringify({t:t,a:md&&md.artist?md.artist:'',al:md&&md.album?md.album:'',"
-        + "art:art,cur:cur,dur:dur,playing:playing});})()"
+        + "art:art,cur:cur,dur:dur,playing:playing,rate:v?v.playbackRate:1,k:v?v.__island:''});})()"
+
+    /// Runs `action` on the tagged element `v`; returns '' in every tab that doesn't hold it.
+    static func controlJS(_ action: String, key: String) -> String {
+        "(function(){var L=document.querySelectorAll('video,audio'),v=null;"
+            + "for(var i=0;i<L.length;i++){if(L[i].__island==='\(key)'){v=L[i];break;}}"
+            + "if(!v)return '';\(action)return '1';})()"
+    }
 
     /// Toggles playback only on a tab that has running or already-started media.
-    private static let toggleJS = "if(v.paused&&!(v.currentTime>0&&!v.ended))return '';"
+    static let toggleJS = "if(v.paused&&!(v.currentTime>0&&!v.ended))return '';"
         + "if(v.paused){v.play();}else{v.pause();}"
 
     // Forward/back buttons in the players of popular sites (YouTube, YouTube Music, SoundCloud, Spotify, etc.).
@@ -507,10 +583,9 @@ final class BrowserSource: MediaSource {
         """
     }
 
-    /// The action runs on the first tab where suitable media is found.
-    private func controlScript(_ action: String) -> String {
-        let js = "(function(){" + Self.pickBest + "if(!v)return '';\(action)return '1';})()"
-        return """
+    /// Offers the script to every tab until the one holding the element answers.
+    private func controlScript(_ js: String) -> String {
+        """
             tell application id "\(id)"
                 repeat with w in windows
                     repeat with tb in tabs of w

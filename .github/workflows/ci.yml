@@ -16,5 +16,7 @@ jobs:
             Sources/*.swift -o "$RUNNER_TEMP/DynamicIsland"
       - name: Compile the experimental Now Playing bridge
         run: clang -dynamiclib -arch arm64 -mmacosx-version-min=14.0 -framework CoreFoundation Bridge/mrbridge.c -o "$RUNNER_TEMP/libmrbridge.dylib"
+      - name: Regression checks
+        run: scripts/test.sh
       - name: Localization keys
         run: scripts/check-localization.sh

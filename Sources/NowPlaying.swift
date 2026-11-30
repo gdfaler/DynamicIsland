@@ -21,11 +21,15 @@ struct Track: Equatable {
     var isPlaying: Bool
     /// Artwork URL (Spotify, web) — stays empty when the artwork arrives as an image instead.
     var artworkURL: String = ""
+    /// Playback speed (web players); the position is extrapolated at this rate.
+    var rate: Double = 1
+    /// Web only: which media element on which page this is — commands go to it.
+    var elementKey: String = ""
 
     var id: String { [title, artist, album].joined(separator: "\u{1}") }
 
     func position(at date: Date = Date()) -> TimeInterval {
-        let raw = isPlaying ? elapsed + date.timeIntervalSince(stamp) : elapsed
+        let raw = isPlaying ? elapsed + date.timeIntervalSince(stamp) * rate : elapsed
         return duration > 0 ? min(max(raw, 0), duration) : max(raw, 0)
     }
 }
@@ -80,6 +84,7 @@ final class NowPlaying: ObservableObject {
     private let music = ScriptablePlayer(.music)
     private let spotify = ScriptablePlayer(.spotify)
     private let browsers = Browser.allCases.map { BrowserSource($0) }
+    private let fetchArtwork: (URL, @escaping (NSImage?) -> Void) -> Void
     /// EXPERIMENTAL: Now Playing from any app through the private MediaRemote framework (off by default).
     private let systemSource = MediaRemoteSource()
     private var sources: [MediaSource] = []
@@ -87,11 +92,15 @@ final class NowPlaying: ObservableObject {
     private var active: MediaSource?
     private var startedPlaying: [String: Date] = [:]
     private var wasPlaying: [String: Bool] = [:]
-    private var shownTrackID: String?
+    /// What the current artwork was loaded for: source, track and URL (the URL may arrive after the title).
+    private var artworkKey: String?
     private var lingerEnd: DispatchWorkItem?
 
-    init() {
-        sources = [music, spotify] + browsers + [systemSource]
+    /// `sources` and `fetchArtwork` are replaced only in tests.
+    init(sources custom: [MediaSource]? = nil,
+         fetchArtwork: @escaping (URL, @escaping (NSImage?) -> Void) -> Void = NowPlaying.download) {
+        self.fetchArtwork = fetchArtwork
+        sources = custom ?? [music, spotify] + browsers + [systemSource]
         for source in sources {
             source.onChange = { [weak self] in self?.recompute() }
         }
@@ -143,16 +152,19 @@ final class NowPlaying: ObservableObject {
         setupHint = sources.first { $0.track == nil && $0.hint != nil }?.hint
 
         let shown = chosen?.track
-        if shown?.id != shownTrackID {
-            shownTrackID = shown?.id
+        var key: String?
+        if let shown, let chosen { key = [chosen.id, shown.id, shown.artworkURL].joined(separator: "\u{2}") }
+        if key != artworkKey {
+            artworkKey = key
             if let shown, let chosen {
+                let apply: (NSImage?) -> Void = { [weak self] image in
+                    guard let self, self.artworkKey == key else { return }
+                    self.setArtwork(image)
+                }
                 if let url = URL(string: shown.artworkURL), !shown.artworkURL.isEmpty {
-                    loadRemoteArtwork(url, for: shown.id)
+                    fetchArtwork(url, apply)
                 } else {
-                    chosen.loadArtwork(for: shown) { [weak self] image in
-                        guard let self, self.shownTrackID == shown.id else { return }
-                        self.setArtwork(image)
-                    }
+                    chosen.loadArtwork(for: shown, completion: apply)
                 }
             } else {
                 setArtwork(nil)
@@ -170,7 +182,7 @@ final class NowPlaying: ObservableObject {
         guard let new else {
             artwork = nil
             backdrop = nil
-            shownTrackID = nil
+            artworkKey = nil
             accent = .white
             isLive = false
             return
@@ -190,13 +202,10 @@ final class NowPlaying: ObservableObject {
         accent = image.flatMap(Self.accentColor) ?? .white
     }
 
-    private func loadRemoteArtwork(_ url: URL, for trackID: String) {
-        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+    static func download(_ url: URL, completion: @escaping (NSImage?) -> Void) {
+        URLSession.shared.dataTask(with: url) { data, _, _ in
             let image = data.flatMap(NSImage.init(data:))
-            DispatchQueue.main.async {
-                guard let self, self.shownTrackID == trackID else { return }
-                self.setArtwork(image)
-            }
+            DispatchQueue.main.async { completion(image) }
         }.resume()
     }
 

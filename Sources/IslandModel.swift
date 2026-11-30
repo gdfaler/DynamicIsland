@@ -117,6 +117,9 @@ final class IslandModel: ObservableObject {
         for source in [settings.objectWillChange, media.objectWillChange, power.objectWillChange, timer.objectWillChange] {
             source.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
         }
+        // Switching the visualizer back on is a fresh request, even if capture was refused or stopped before.
+        settings.$reactiveViz.dropFirst().removeDuplicates().filter { $0 }
+            .sink { [weak meter] _ in meter?.resetRetry() }.store(in: &subscriptions)
         // Keep audio capture on only while a track is actually playing and the visualizer is enabled in settings.
         for source in [media.objectWillChange, settings.objectWillChange] {
             source.sink { [weak self] _ in DispatchQueue.main.async { self?.syncMeter() } }.store(in: &subscriptions)
