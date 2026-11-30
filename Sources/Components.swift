@@ -235,3 +235,46 @@ struct CountdownText: View {
             .animation(.default, value: timer.seconds)
     }
 }
+
+/// A thin progress ring; without a fraction a quarter of it keeps turning.
+struct ProgressRing: View {
+    var fraction: Double?
+    var color: Color
+    /// Set in windows nobody sees, so the spinner doesn't redraw there.
+    var paused = false
+
+    var body: some View {
+        ZStack {
+            Circle().stroke(color.opacity(0.25), lineWidth: 2.5)
+            if let fraction {
+                arc(min(max(fraction, 0.02), 1))
+            } else {
+                TimelineView(.animation(minimumInterval: 1 / 20, paused: paused)) { context in
+                    arc(0.25).rotationEffect(.degrees(context.date.timeIntervalSinceReferenceDate * 360))
+                }
+            }
+        }
+    }
+
+    private func arc(_ length: Double) -> some View {
+        Circle()
+            .trim(from: 0, to: length)
+            .stroke(color, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+            .rotationEffect(.degrees(-90))
+    }
+}
+
+/// The timer in a bubble: how much is left as a ring, with the minutes (the seconds in the last one) inside.
+struct TimerRing: View {
+    @ObservedObject var timer: CountdownTimer
+
+    var body: some View {
+        let left = timer.seconds > 60 ? (timer.seconds + 59) / 60 : timer.seconds
+        ProgressRing(fraction: timer.total > 0 ? Double(timer.seconds) / Double(timer.total) : 0,
+                     color: timer.isRunning ? Palette.orange : Palette.orange.opacity(0.5))
+            .overlay(Text("\(left)")
+                .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(Palette.orange))
+    }
+}

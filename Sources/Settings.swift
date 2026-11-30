@@ -28,6 +28,7 @@ final class Settings: ObservableObject {
     @Published var power: Bool { didSet { defaults.set(power, forKey: "power") } }
     @Published var volume: Bool { didSet { defaults.set(volume, forKey: "volume") } }
     @Published var devices: Bool { didSet { defaults.set(devices, forKey: "devices") } }
+    @Published var downloads: Bool { didSet { defaults.set(downloads, forKey: "downloads") } }
     @Published var expandOnHover: Bool { didSet { defaults.set(expandOnHover, forKey: "expandOnHover") } }
     @Published var haptics: Bool { didSet { defaults.set(haptics, forKey: "haptics") } }
     @Published var showInFullscreen: Bool { didSet { defaults.set(showInFullscreen, forKey: "showInFullscreen") } }
@@ -46,6 +47,7 @@ final class Settings: ObservableObject {
     private init() {
         defaults.register(defaults: [
             "music": true, "web": true, "reactiveViz": true, "updateCheck": true, "power": true, "volume": true, "devices": true,
+            "downloads": true,
             "expandOnHover": true, "haptics": true, "showInFullscreen": true, "menuBarIcon": true, "virtualIsland": true,
         ])
         music = defaults.bool(forKey: "music")
@@ -55,6 +57,7 @@ final class Settings: ObservableObject {
         power = defaults.bool(forKey: "power")
         volume = defaults.bool(forKey: "volume")
         devices = defaults.bool(forKey: "devices")
+        downloads = defaults.bool(forKey: "downloads")
         expandOnHover = defaults.bool(forKey: "expandOnHover")
         haptics = defaults.bool(forKey: "haptics")
         showInFullscreen = defaults.bool(forKey: "showInFullscreen")

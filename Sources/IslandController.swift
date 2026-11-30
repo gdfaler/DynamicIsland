@@ -99,6 +99,16 @@ final class IslandWindow {
                       width: width + 2 * margin, height: height + margin + 4)
     }
 
+    /// The bubble beside the island (and the gap to it), in screen coordinates.
+    private var bubbleRect: CGRect? {
+        guard model.bubble != nil else { return nil }
+        let scale = model.scale
+        let frame = panel.frame
+        let height = model.layout.height * scale
+        return CGRect(x: frame.midX + model.layout.width * scale / 2, y: frame.maxY - height - 3,
+                      width: (IslandModel.bubbleGap + model.bubbleSize + 3) * scale, height: height + 7)
+    }
+
     func pointerMoved() {
         guard panel.isVisible else { return }
         // A display that doesn't carry the island lets everything through.
@@ -107,15 +117,19 @@ final class IslandWindow {
             if model.isHovering { model.pointerExited() }
             return
         }
-        let inside = islandRect.contains(NSEvent.mouseLocation)
+        let location = NSEvent.mouseLocation
+        let overBubble = bubbleRect?.contains(location) ?? false
+        let inside = overBubble || islandRect.contains(location)
         if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
-        guard inside != model.isHovering else { return }
-        if inside {
-            model.pointerEntered()
-            watchHover()
-        } else {
-            model.pointerExited()
+        if inside != model.isHovering {
+            if inside {
+                model.pointerEntered()
+                watchHover()
+            } else {
+                model.pointerExited()
+            }
         }
+        if inside { model.pointer(at: location, overBubble: overBubble) }
     }
 
     /// The island also resizes under a still cursor, with no mouse events then — while it's under the cursor
@@ -144,6 +158,7 @@ final class IslandController {
     private let menu: NSMenu
     private var windows: [CGDirectDisplayID: IslandWindow] = [:]
     private var monitors: [Any] = []
+    private var swipe = SwipeRecognizer()
     /// The display the island follows in `.follow` mode, and the one it's about to move to.
     private var followed: CGDirectDisplayID?
     private var pendingFollow: (id: CGDirectDisplayID, work: DispatchWorkItem)?
@@ -171,6 +186,9 @@ final class IslandController {
         }) { monitors.append(monitor) }
         if let monitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown, handler: { [weak self] event in
             self?.showMenu(for: event) == true ? nil : event
+        }) { monitors.append(monitor) }
+        if let monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel, handler: { [weak self] event in
+            self?.scrolled(event) == true ? nil : event
         }) { monitors.append(monitor) }
     }
 
@@ -265,6 +283,26 @@ final class IslandController {
         }
         pendingFollow = (id, work)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    /// Two-finger swipes on a trackpad (or Magic Mouse) over an island. Wheel clicks and momentum don't count.
+    private func scrolled(_ event: NSEvent) -> Bool {
+        guard let window = windows.values.first(where: { $0.panel === event.window }) else { return false }
+        guard event.hasPreciseScrollingDeltas, event.momentumPhase.isEmpty else { return true }
+        if event.phase.contains(.began) {
+            swipe.begin()
+            window.model.gestureBegan()
+        }
+        // The deltas follow the content; turn them into the direction of the fingers.
+        let sign: CGFloat = event.isDirectionInvertedFromDevice ? 1 : -1
+        if let direction = swipe.move(dx: sign * event.scrollingDeltaX, dy: sign * event.scrollingDeltaY) {
+            window.model.swipe(direction)
+        }
+        if !event.phase.isDisjoint(with: [.ended, .cancelled]) {
+            swipe.end()
+            window.model.gestureEnded()
+        }
+        return true
     }
 
     private func showMenu(for event: NSEvent) -> Bool {

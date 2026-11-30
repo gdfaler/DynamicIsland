@@ -52,6 +52,26 @@ enum Snapshots {
                 model.pendingUpdate = "1.2"
                 model.expand()
             }),
+            ("16-music-timer-split", {
+                model.pendingUpdate = nil
+                model.collapse()
+                model.swipe(.up)    // dismisses the update alert still on screen
+                model.timer.start(minutes: 25)
+            }),
+            ("17-swapped", { model.swapActivities() }),
+            ("18-download", {
+                model.timer.cancel()
+                model.media.present(nil)
+                model.downloads.preview(DownloadState(count: 1, percent: 42, name: "Xcode_26.xip"))
+            }),
+            ("19-download-timer", { model.timer.start(minutes: 5) }),
+            ("20-expanded-download", { model.expand() }),
+            ("21-downloaded", {
+                model.collapse()
+                model.timer.cancel()
+                model.downloads.preview(nil)
+                model.show(.downloaded(name: "Xcode_26.xip"))
+            }),
         ]
         func step() {
             guard let (name, action) = steps.popFirst() else { return NSApp.terminate(nil) }

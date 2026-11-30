@@ -222,6 +222,13 @@ struct SettingsView: View {
                 Text(L("Alerts"))
             }
             Section {
+                SettingToggle(title: L("Download progress"),
+                              detail: L("Files going to the Downloads folder, from apps that report their progress to macOS."),
+                              isOn: $settings.downloads)
+            } header: {
+                Text(L("Activities"))
+            }
+            Section {
                 SettingToggle(title: L("Now Playing from any app (experimental)"),
                               detail: L("Reads Now Playing from any app through a private macOS interface (via a helper process). May stop working after a macOS update."),
                               isOn: $settings.anyApp)
@@ -230,7 +237,6 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .scrollDisabled(true)
     }
 
     private var about: some View {

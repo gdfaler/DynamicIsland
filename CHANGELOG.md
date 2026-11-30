@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.0
+
+- Split island: with two activities at once the second one detaches into a bubble; click it to swap them.
+- Trackpad gestures: swipe sideways to skip tracks or swap activities, down to expand, up to collapse or dismiss.
+- Download progress in the island, for apps that report it to macOS (Downloads folder). Can be turned off.
+
 ## 1.3.3
 
 - **Safer updates.** The old version is kept until the new one has started and stayed up, and is put back otherwise.

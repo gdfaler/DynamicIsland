@@ -99,3 +99,9 @@
 "GitHub is limiting requests right now. Try again later." = "GitHub временно ограничил число запросов. Попробуйте позже.";
 "GitHub didn't answer the update check (HTTP %d)." = "GitHub не ответил на проверку обновлений (HTTP %d).";
 "GitHub's answer to the update check couldn't be read." = "Не удалось разобрать ответ GitHub на проверку обновлений.";
+"Downloaded" = "Загружено";
+"Downloading" = "Загрузка";
+"Downloads: %d" = "Загрузок: %d";
+"Download progress" = "Ход загрузок";
+"Files going to the Downloads folder, from apps that report their progress to macOS." = "Файлы, загружаемые в папку «Загрузки», из программ, которые сообщают macOS о ходе загрузки.";
+"Activities" = "Активности";
