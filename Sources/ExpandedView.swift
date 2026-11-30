@@ -21,6 +21,9 @@ struct ExpandedView: View {
             } else {
                 ClockPanel(hint: model.media.setupHint)
             }
+            if let download = model.downloads.state {
+                DownloadPanel(download: download)
+            }
             TimerPanel(timer: model.timer)
         }
         .padding(.horizontal, 20)
@@ -218,6 +221,35 @@ struct ClockPanel: View {
             }
         }
         .frame(height: Self.height, alignment: .top)
+    }
+}
+
+/// A row for the running downloads.
+struct DownloadPanel: View {
+    static let height: CGFloat = 34
+    var download: DownloadState
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Palette.blue)
+            Text(download.count > 1 ? String(format: L("Downloads: %d"), download.count)
+                    : download.name.isEmpty ? L("Downloading") : download.name)
+                .foregroundStyle(.white)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let percent = download.percent {
+                LevelBar(fraction: Double(percent) / 100).frame(width: 90)
+                Text("\(percent) %").monospacedDigit().foregroundStyle(Palette.secondary)
+                    .frame(width: 40, alignment: .trailing)
+            } else {
+                ProgressRing(fraction: nil, color: Palette.blue).frame(width: 14, height: 14)
+            }
+        }
+        .font(.system(size: 12, weight: .medium))
+        .lineLimit(1)
+        .frame(height: Self.height)
     }
 }
 

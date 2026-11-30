@@ -32,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let power = PowerMonitor()
     private let audio = AudioMonitor()
     private let timer = CountdownTimer()
+    private let downloads = DownloadMonitor()
     private let meter = AudioMeter()
     private let updates = UpdateChecker()
     private let settingsWindow = SettingsWindowController()
@@ -51,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         (L("Charging & low battery"), \.power),
         (L("Volume"), \.volume),
         (L("Audio devices"), \.devices),
+        (L("Download progress"), \.downloads),
         (L("Expand on hover"), \.expandOnHover),
         (L("Trackpad haptics"), \.haptics),
         (L("Show in fullscreen"), \.showInFullscreen),
@@ -59,12 +61,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         (L("Menu bar icon"), \.menuBarIcon),
     ]
     /// How many leading toggles concern the island's content; the rest concern its behavior.
-    private static let contentToggles = 7
+    private static let contentToggles = 8
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         menu.delegate = self
         let controller = IslandController(settings: settings, menu: menu) { [self] in
-            let model = IslandModel(settings: settings, media: media, power: power, timer: timer, meter: meter)
+            let model = IslandModel(settings: settings, media: media, power: power, timer: timer,
+                                    downloads: downloads, meter: meter)
             model.openUpdate = { [weak self] in self?.installUpdate() }
             return model
         }
@@ -78,6 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         timer.onFinish = { [weak self] in self?.controller?.show(.timerDone) }
+        downloads.onFinish = { [weak self] name in self?.controller?.show(.downloaded(name: name)) }
         power.onAlert = { [weak self] kind in
             guard let self, self.settings.power else { return }
             self.controller?.show(kind)
@@ -127,6 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func applySettings() {
         media.configure(localPlayers: settings.music, web: settings.web, anyApp: settings.anyApp)
+        downloads.setEnabled(settings.downloads)
         controller?.applyFullscreenBehavior()
         controller?.place()
         settings.updateCheck ? updates.start() : updates.stop()

@@ -20,6 +20,12 @@ Native SwiftUI, documented system facilities by default (one clearly labelled ex
 - 🎵 **Music from several sources** — Music, Spotify, and the **browser (Safari, Chrome, Brave, Edge, Arc: YouTube, YouTube Music, SoundCloud, etc.)**. The one that started playing most recently becomes active.
 - 🎚 **Playback control** — play/pause, scrub, next/previous track right from the island.
 - 📊 **A visualizer driven by the real sound** — the bars dance to the spectrum of the music that's playing (FFT via vDSP), the bars are cut out of the track's artwork blurred beyond recognition, so each cover gives its own colors.
+- 🫧 **Split island** — with two things going on at once (say, music and a timer), the second one detaches into a
+  bubble beside the island, as on iPhone; click the bubble to swap them.
+- 👆 **Trackpad gestures** — swipe sideways over the island for the next/previous track (or to swap the two
+  activities), down to expand, up to collapse or dismiss an alert.
+- ⬇️ **Download progress** — for files going to Downloads from apps that report their progress to macOS (the same
+  thing the Dock shows).
 - ⏱ **Timer** — quick-start for 1–45 minutes, with a sound and a pop-out alert when it finishes.
 - 🔋 **Alerts** — charger plugged in, low battery (20/10/5 %), volume change, output-device change (headphones, AirPods, speaker, HDMI…).
 - 🖱 **Expand on hover** or by clicking — a panel with the player, clock and timer.
@@ -145,6 +151,8 @@ Sources/
   Components.swift     equalizer (bars masked by the blurred artwork), battery, artwork, etc.
   Backdrop.swift       the artwork blurred for the visualizer
   Localization.swift   L() — string lookup
+  Activities.swift     what the collapsed island shows (split island) and swipe recognition
+  Downloads.swift      download progress published by other apps (NSProgress)
   Theme.swift          the notch shape, colors, animations
   Snapshots.swift      state snapshots for layout checks (ISLAND_SNAPSHOT_DIR)
 Resources/             localizations (<lang>.lproj/Localizable.strings)

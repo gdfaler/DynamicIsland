@@ -3,6 +3,7 @@ import SwiftUI
 enum Palette {
     static let green = Color(red: 0.19, green: 0.82, blue: 0.35)
     static let orange = Color(red: 1.0, green: 0.62, blue: 0.04)
+    static let blue = Color(red: 0.04, green: 0.52, blue: 1.0)
     static let red = Color(red: 1.0, green: 0.27, blue: 0.23)
     static let secondary = Color.white.opacity(0.55)
     static let groove = Color.white.opacity(0.18)

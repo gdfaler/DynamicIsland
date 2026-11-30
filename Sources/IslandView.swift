@@ -14,6 +14,28 @@ struct IslandView: View {
         let layout = model.layout
         let visibility = model.visibility
         ZStack(alignment: .top) {
+            island(layout)
+            if let bubble = model.bubble {
+                BubbleView(model: model, activity: bubble)
+                    .offset(x: layout.width / 2 + IslandModel.bubbleGap + model.bubbleSize / 2, y: 2)
+                    .transition(.scale(scale: 0.4).combined(with: .opacity)
+                        .combined(with: .offset(x: -model.bubbleSize)))
+            }
+        }
+        .opacity(visibility)
+        .scaleEffect(x: 0.55 + 0.45 * visibility, y: 0.35 + 0.65 * visibility, anchor: .top)
+        .animation(Motion.presence, value: visibility)
+        .scaleEffect(model.scale, anchor: .top)
+        .offset(x: pixelSnap(layout))
+        .animation(layout.isExpanded ? Motion.open : Motion.close, value: layout)
+        .animation(Motion.open, value: model.bubble)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .ignoresSafeArea()
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func island(_ layout: IslandLayout) -> some View {
+        ZStack(alignment: .top) {
             switch model.presentation {
             case .expanded:
                 ExpandedView(model: model).transition(.islandContent)
@@ -30,18 +52,42 @@ struct IslandView: View {
         .frame(width: layout.width, height: layout.height, alignment: .top)
         .background(Color.black)
         .clipShape(NotchShape(bottomRadius: layout.bottomRadius, topFillet: layout.topFillet))
-        .opacity(visibility)
-        .scaleEffect(x: 0.55 + 0.45 * visibility, y: 0.35 + 0.65 * visibility, anchor: .top)
-        .animation(Motion.presence, value: visibility)
-        .scaleEffect(model.scale, anchor: .top)
-        .offset(x: pixelSnap(layout))
         .shadow(color: .black.opacity(layout.isExpanded ? 0.4 : 0), radius: 12, y: 6)
         .contentShape(Rectangle())
         .onTapGesture { model.tapped() }
-        .animation(layout.isExpanded ? Motion.open : Motion.close, value: layout)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .ignoresSafeArea()
-        .environment(\.colorScheme, .dark)
+        .onLongPressGesture(minimumDuration: 0.4) { model.userExpand() }
+    }
+}
+
+/// The second activity, detached from the island like on iPhone. Tapping it swaps the two.
+struct BubbleView: View {
+    @ObservedObject var model: IslandModel
+    var activity: Activity
+
+    var body: some View {
+        Button { model.swapActivities() } label: {
+            ZStack {
+                Circle().fill(Color.black)
+                content
+            }
+            .frame(width: model.bubbleSize, height: model.bubbleSize)
+        }
+        .buttonStyle(IslandButtonStyle())
+    }
+
+    @ViewBuilder private var content: some View {
+        switch activity {
+        case .music:
+            ArtworkView(image: model.media.artwork, size: model.bubbleSize - 10)
+        case .timer:
+            TimerRing(timer: model.timer)
+                .padding(3.5)
+        case .download:
+            ProgressRing(fraction: model.downloads.state?.fraction, color: Palette.blue, paused: !model.isShown)
+                .overlay(Image(systemName: "arrow.down").font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Palette.blue))
+                .padding(3.5)
+        }
     }
 }
 
@@ -64,26 +110,46 @@ struct EarRow<Leading: View, Trailing: View>: View {
     }
 }
 
-/// The collapsed island with what's going on: track artwork on the left, equalizer or timer on the right.
+/// The collapsed island with the main activity: an icon on the left of the cutout, its state on the right.
 struct CompactRow: View {
     @ObservedObject var model: IslandModel
 
     var body: some View {
         EarRow(inset: 15, height: model.notch.height) {
-            if model.musicIsLive {
+            switch model.primaryActivity {
+            case .music:
                 ArtworkView(image: model.media.artwork, size: 20)
-            } else {
+            case .timer:
                 Image(systemName: "timer")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(Palette.orange)
+            case .download:
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Palette.blue)
+            case nil:
+                EmptyView()
             }
         } trailing: {
-            if model.timer.isActive {
-                CountdownText(timer: model.timer, size: 13)
-            } else {
+            switch model.primaryActivity {
+            case .music:
                 EqualizerBars(meter: model.meter, color: model.media.accent, image: model.media.backdrop,
                               isPlaying: model.media.track?.isPlaying ?? false)
                     .frame(width: 20, height: 15)
+            case .timer:
+                CountdownText(timer: model.timer, size: 13)
+            case .download:
+                if let percent = model.downloads.state?.percent {
+                    Text("\(percent) %")
+                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(Palette.blue)
+                } else {
+                    ProgressRing(fraction: nil, color: Palette.blue, paused: !model.isShown)
+                        .frame(width: 14, height: 14)
+                }
+            case nil:
+                EmptyView()
             }
         }
     }
@@ -126,6 +192,10 @@ struct AlertRow: View {
             Image(systemName: "arrow.triangle.2.circlepath")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Palette.green)
+        case .downloaded:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Palette.blue)
         }
     }
 
@@ -147,6 +217,8 @@ struct AlertRow: View {
             Text("v\(version)").foregroundStyle(Palette.green).monospacedDigit()
         case .updating(let percent):
             Text(percent.map { "\($0) %" } ?? L("Installing")).foregroundStyle(Palette.green).monospacedDigit()
+        case .downloaded(let name):
+            Text(name.isEmpty ? L("Downloaded") : name).truncationMode(.middle)
         }
     }
 

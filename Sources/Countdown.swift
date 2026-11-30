@@ -7,6 +7,8 @@ final class CountdownTimer: ObservableObject {
     @Published private(set) var seconds = 0
     @Published private(set) var isActive = false
     @Published private(set) var isRunning = false
+    /// The whole length in seconds, for the progress ring.
+    private(set) var total = 0
 
     var onFinish: (() -> Void)?
     private var endDate = Date()
@@ -14,6 +16,7 @@ final class CountdownTimer: ObservableObject {
 
     func start(minutes: Int) {
         seconds = minutes * 60
+        total = seconds
         isActive = true
         resume()
     }
@@ -31,6 +34,7 @@ final class CountdownTimer: ObservableObject {
 
     func add(minutes: Int) {
         guard isActive else { return }
+        total += minutes * 60
         seconds += minutes * 60
         endDate.addTimeInterval(TimeInterval(minutes * 60))
     }
@@ -41,6 +45,7 @@ final class CountdownTimer: ObservableObject {
         isRunning = false
         isActive = false
         seconds = 0
+        total = 0
     }
 
     private func resume() {

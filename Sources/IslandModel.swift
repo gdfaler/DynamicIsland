@@ -12,6 +12,7 @@ struct IslandAlert: Equatable {
         case update(version: String)
         /// An update being installed: the download's percentage, or nil for the steps without one.
         case updating(percent: Int?)
+        case downloaded(name: String)
     }
 
     var kind: Kind
@@ -26,6 +27,7 @@ struct IslandAlert: Equatable {
         case .timerDone: return 4
         case .update: return 5
         case .updating: return 6
+        case .downloaded: return 7
         }
     }
 
@@ -35,14 +37,18 @@ struct IslandAlert: Equatable {
         case .charging: return 82
         case .lowBattery: return 98
         case .volume: return 84
-        case .device(let name, _):
-            let font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
-            let width = (name as NSString).size(withAttributes: [.font: font]).width
-            return min(max(ceil(width), 30), 128) + 18
+        case .device(let name, _): return Self.textEar(name)
+        case .downloaded(let name): return Self.textEar(name.isEmpty ? L("Downloaded") : name)
         case .timerDone: return 76
         case .update: return 96
         case .updating: return 104
         }
+    }
+
+    private static func textEar(_ text: String) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        let width = (text as NSString).size(withAttributes: [.font: font]).width
+        return min(max(ceil(width), 30), 128) + 18
     }
 
     var duration: TimeInterval {
@@ -51,6 +57,7 @@ struct IslandAlert: Equatable {
         case .timerDone: return 6
         case .update: return 9
         case .updating: return 4
+        case .downloaded: return 4
         default: return 3
         }
     }
@@ -80,6 +87,7 @@ final class IslandModel: ObservableObject {
     let media: NowPlaying
     let power: PowerMonitor
     let timer: CountdownTimer
+    let downloads: DownloadMonitor
     /// Sound level for the visualizer — capture turns on only while something is playing.
     let meter: AudioMeter
 
@@ -96,6 +104,10 @@ final class IslandModel: ObservableObject {
     @Published private(set) var isExpanded = false
     @Published private(set) var isHovering = false
     @Published private(set) var alert: IslandAlert?
+    private let choice = ActivityChoice.shared
+    private var rest = HoverRest()
+    private var pointer = CGPoint.zero
+    private var didSwipe = false
 
     /// A release the user hasn't opened yet: the expanded island shows a chip for it.
     @Published var pendingUpdate: String?
@@ -107,15 +119,22 @@ final class IslandModel: ObservableObject {
     private var pendingCollapse: DispatchWorkItem?
     private var pendingDismissal: DispatchWorkItem?
 
-    init(settings: Settings, media: NowPlaying, power: PowerMonitor, timer: CountdownTimer, meter: AudioMeter) {
+    init(settings: Settings, media: NowPlaying, power: PowerMonitor, timer: CountdownTimer, downloads: DownloadMonitor,
+         meter: AudioMeter) {
+        self.downloads = downloads
         self.settings = settings
         self.meter = meter
         self.media = media
         self.power = power
         self.timer = timer
-        // The island's size depends on both the player and the timer — their changes redraw the whole island.
-        for source in [settings.objectWillChange, media.objectWillChange, power.objectWillChange, timer.objectWillChange] {
+        // The island's size depends on both the activities — their changes redraw the whole island.
+        for source in [settings.objectWillChange, media.objectWillChange, power.objectWillChange, timer.objectWillChange,
+                       downloads.objectWillChange, ActivityChoice.shared.objectWillChange] {
             source.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
+        }
+        // A choice made by tapping a bubble ends with the activity it was made for (checked after the change).
+        for source in [media.objectWillChange, timer.objectWillChange, downloads.objectWillChange] {
+            source.sink { [weak self] _ in DispatchQueue.main.async { self?.expireChoice() } }.store(in: &subscriptions)
         }
         // Switching the visualizer back on is a fresh request, even if capture was refused or stopped before.
         settings.$reactiveViz.dropFirst().removeDuplicates().filter { $0 }
@@ -124,6 +143,10 @@ final class IslandModel: ObservableObject {
         for source in [media.objectWillChange, settings.objectWillChange] {
             source.sink { [weak self] _ in DispatchQueue.main.async { self?.syncMeter() } }.store(in: &subscriptions)
         }
+    }
+
+    private func expireChoice() {
+        choice.expire(live: liveActivities)
     }
 
     private func syncMeter() {
@@ -140,10 +163,39 @@ final class IslandModel: ObservableObject {
     /// mismatch), so it blends with the notch at rest and doesn't cover windows in fullscreen.
     static let drop: CGFloat = 0
 
+    private var liveActivities: Set<Activity> {
+        var live: Set<Activity> = []
+        if musicIsLive { live.insert(.music) }
+        if timer.isActive { live.insert(.timer) }
+        if downloads.state != nil { live.insert(.download) }
+        return live
+    }
+
+    private var arrangement: (primary: Activity?, secondary: Activity?) {
+        Activity.arrange(live: liveActivities, promoted: choice.promoted)
+    }
+
+    /// What the collapsed island itself shows.
+    var primaryActivity: Activity? { arrangement.primary }
+
+    /// The second activity, detached into a bubble beside the collapsed island.
+    var bubble: Activity? { presentation == .compact ? arrangement.secondary : nil }
+
+    static let bubbleGap: CGFloat = 6
+    var bubbleSize: CGFloat { notch.height - 4 }
+
+    func swapActivities() {
+        guard let other = bubble else { return }
+        choice.promoted = other
+        rest.hold(at: pointer)
+        pendingExpansion?.cancel()
+        haptic(.levelChange)
+    }
+
     var presentation: Presentation {
         if isExpanded { return .expanded }
         if let alert { return .alert(alert) }
-        if musicIsLive || timer.isActive { return .compact }
+        if primaryActivity != nil { return .compact }
         return .idle
     }
 
@@ -170,6 +222,7 @@ final class IslandModel: ObservableObject {
 
     var expandedHeight: CGFloat {
         notch.height + (showsMusic ? MusicPanel.height : ClockPanel.height) + TimerPanel.height
+            + (downloads.state != nil ? DownloadPanel.height : 0)
     }
 
     var layout: IslandLayout {
@@ -184,7 +237,12 @@ final class IslandModel: ObservableObject {
             return IslandLayout(width: notch.width + 2 * alert.earWidth + 8 * lift, height: base + 3 * lift,
                                 bottomRadius: 13, topFillet: 0, isExpanded: false)
         case .compact:
-            let ear: CGFloat = timer.isActive ? 54 : 36
+            let ear: CGFloat
+            switch primaryActivity {
+            case .timer: ear = 54
+            case .download: ear = 50
+            default: ear = 36
+            }
             return IslandLayout(width: notch.width + 2 * ear + 8 * lift, height: base + 3 * lift,
                                 bottomRadius: 13, topFillet: 0, isExpanded: false)
         case .idle:
@@ -210,21 +268,84 @@ final class IslandModel: ObservableObject {
     func pointerExited() {
         guard isHovering else { return }
         isHovering = false
+        rest.reset()
         pendingExpansion?.cancel()
         if isExpanded {
             schedule(&pendingCollapse, after: 0.35) { [weak self] in self?.collapse() }
         }
     }
 
+    /// The bubble is for tapping: resting the cursor on it doesn't expand the island.
+    func pointer(at location: CGPoint, overBubble: Bool) {
+        pointer = location
+        if overBubble {
+            rest.hold(at: location)
+            pendingExpansion?.cancel()
+        } else if rest.release(at: location) {
+            armExpansion()
+        }
+    }
+
+    private func armExpansion() {
+        guard isHovering, !isExpanded, hoverExpands, !rest.isHolding else { return }
+        schedule(&pendingExpansion, after: 0.28) { [weak self] in self?.expand() }
+    }
+
+    /// Expanding asked for by hand (tap, long press, swipe down); install progress stays in view.
+    func userExpand() {
+        if case .updating = alert?.kind { return }
+        expand()
+    }
+
+    // MARK: - Gestures
+
+    /// Fingers are on the trackpad over the island: don't expand under them mid-gesture.
+    func gestureBegan() {
+        didSwipe = false
+        pendingExpansion?.cancel()
+    }
+
+    /// A touch that turned out not to be a swipe leaves hover expansion as it was.
+    func gestureEnded() {
+        if !didSwipe { armExpansion() }
+    }
+
+    /// Sideways: the next or previous track, or swap the two activities when there's no track to skip.
+    /// Down expands; up collapses, or dismisses an alert.
+    func swipe(_ direction: SwipeDirection) {
+        didSwipe = true
+        switch direction {
+        case .down:
+            userExpand()
+        case .up:
+            if isExpanded {
+                collapse()
+                haptic(.levelChange)
+            } else if let alert {
+                if case .updating = alert.kind { return }
+                pendingDismissal?.cancel()
+                self.alert = nil
+                haptic(.levelChange)
+            }
+        case .left, .right:
+            if case .alert = presentation { return }
+            if showsMusic, media.canSkip, isExpanded || primaryActivity == .music {
+                direction == .left ? media.next() : media.previous()
+                haptic(.alignment)
+            } else {
+                swapActivities()
+            }
+        }
+    }
+
     /// A tap on the island: an "update" alert opens the release page, anything else expands the island.
     func tapped() {
-        if case .updating = alert?.kind { return }
         if case .update = alert?.kind {
             alert = nil
             pendingDismissal?.cancel()
             openUpdate?()
         } else {
-            expand()
+            userExpand()
         }
     }
 

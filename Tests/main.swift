@@ -342,5 +342,118 @@ do {
     check(retry.failed(stream(-3815), at: now.addingTimeInterval(31)) == 1, "a healthy run resets the pause")
 }
 
+// MARK: - Split island
+
+do {
+    let both = Activity.arrange(live: [.timer, .music], promoted: nil)
+    check(both.primary == .music && both.secondary == .timer, "music stays, the timer detaches")
+    let swapped = Activity.arrange(live: [.timer, .music], promoted: .timer)
+    check(swapped.primary == .timer && swapped.secondary == .music, "a tapped bubble takes the island")
+    let gone = Activity.arrange(live: [.music], promoted: .timer)
+    check(gone.primary == .music && gone.secondary == nil, "a finished activity is not kept in front")
+    let three = Activity.arrange(live: [.download, .timer, .music], promoted: .download)
+    check(three.primary == .download && three.secondary == .music, "the rest keep their order")
+    check(Activity.arrange(live: [], promoted: .music).primary == nil, "nothing live, nothing shown")
+}
+
+// MARK: - The bubble choice and hover
+
+do {
+    let choice = ActivityChoice()
+    choice.promoted = .timer
+    choice.expire(live: [.timer, .music])
+    check(choice.promoted == .timer, "a choice lasts while its activity does")
+    choice.expire(live: [.music])
+    check(choice.promoted == nil, "and ends with it")
+
+    var rest = HoverRest()
+    check(!rest.release(at: .zero), "nothing held, nothing to re-arm")
+    rest.hold(at: CGPoint(x: 100, y: 10))
+    check(!rest.release(at: CGPoint(x: 100, y: 10)), "the island resized under a still cursor")
+    check(!rest.release(at: CGPoint(x: 104, y: 12)), "jitter after a click")
+    check(rest.release(at: CGPoint(x: 80, y: 10)) && !rest.isHolding, "a real move arms once")
+    check(!rest.release(at: CGPoint(x: 60, y: 10)), "only once")
+}
+
+// MARK: - Swipes
+
+do {
+    var swipe = SwipeRecognizer()
+    check(swipe.move(dx: 100, dy: 0) == nil, "a gesture not seen from its start is ignored")
+    swipe.begin()
+    check(swipe.move(dx: -25, dy: 3) == nil, "short travel is not a swipe yet")
+    check(swipe.move(dx: -25, dy: 3) == .left, "travel adds up")
+    check(swipe.move(dx: -80, dy: 0) == nil, "one swipe per gesture")
+    swipe.begin()
+    check(swipe.move(dx: 60, dy: 0) == .right, "right")
+    swipe.begin()
+    check(swipe.move(dx: 0, dy: -60) == .up, "up")
+    swipe.begin()
+    check(swipe.move(dx: 0, dy: 60) == .down, "down")
+    swipe.begin()
+    check(swipe.move(dx: 50, dy: 45) == nil, "a diagonal is ignored")
+    swipe.begin()
+    swipe.end()
+    check(swipe.move(dx: 90, dy: 0) == nil, "nothing after the end")
+}
+
+// MARK: - Downloads
+
+func published(_ kind: Any?, _ name: String, total: Int64 = 100) -> Progress {
+    let progress = Progress(parent: nil, userInfo: nil)
+    progress.kind = .file
+    if let kind { progress.setUserInfoObject(kind, forKey: .fileOperationKindKey) }
+    progress.setUserInfoObject(URL(fileURLWithPath: "/tmp/" + name), forKey: .fileURLKey)
+    progress.totalUnitCount = total
+    return progress
+}
+
+do {
+    check(DownloadMonitor.displayName(URL(fileURLWithPath: "/d/a.zip.download")) == "a.zip", "Safari suffix")
+    check(DownloadMonitor.displayName(URL(fileURLWithPath: "/d/Unconfirmed 7.crdownload")) == "", "placeholder name")
+    let monitor = DownloadMonitor()
+    var finished: [String] = []
+    monitor.onFinish = { finished.append($0) }
+    check(monitor.track(published(Progress.FileOperationKind.copying, "c")) == nil, "copying is not a download")
+    check(monitor.track(published(nil, "n")) == nil, "no operation kind")
+    // From another process the kind arrives as a plain string.
+    let first = published("NSProgressFileOperationKindDownloading", "one.zip.download")
+    let endFirst = monitor.track(first)
+    check(monitor.state == DownloadState(count: 1, percent: 0, name: "one.zip"), "a download appears")
+    first.completedUnitCount = 50
+    check(monitor.state?.percent == 50, "progress follows")
+    let second = published(Progress.FileOperationKind.receiving, "two")
+    let endSecond = monitor.track(second)
+    check(monitor.state == DownloadState(count: 2, percent: 25, name: "two"), "two downloads average")
+    endSecond?()
+    check(finished.isEmpty, "withdrawn unfinished: no announcement")
+    first.completedUnitCount = 100
+    endFirst?()
+    check(finished == ["one.zip"] && monitor.state == nil, "a finished one is announced")
+    endFirst?()
+    check(finished.count == 1, "only once")
+    let cancelled = published(Progress.FileOperationKind.downloading, "x")
+    let endCancelled = monitor.track(cancelled)
+    cancelled.completedUnitCount = 100
+    cancelled.cancel()
+    endCancelled?()
+    check(finished.count == 1, "cancelled: no announcement")
+    let unknown = monitor.track(published(Progress.FileOperationKind.downloading, "u", total: -1))
+    check(monitor.state != nil && monitor.state?.percent == nil, "unknown size has no percentage")
+    unknown?()
+}
+
+// MARK: - Timer length for the ring
+
+do {
+    let timer = CountdownTimer()
+    timer.start(minutes: 2)
+    check(timer.total == 120, "total set")
+    timer.add(minutes: 1)
+    check(timer.total == 180 && timer.seconds == 180, "total grows with +1 min")
+    timer.cancel()
+    check(timer.total == 0, "cleared")
+}
+
 print(failures == 0 ? "All checks passed" : "\(failures) check(s) failed")
 exit(failures == 0 ? 0 : 1)
