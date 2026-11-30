@@ -96,3 +96,6 @@
 "Couldn't prepare the installer." = "Не удалось подготовить установщик.";
 "Couldn't start the installer." = "Не удалось запустить установщик.";
 "The download isn't signed by the same developer as this app." = "Загрузка подписана не тем же разработчиком, что и это приложение.";
+"GitHub is limiting requests right now. Try again later." = "GitHub временно ограничил число запросов. Попробуйте позже.";
+"GitHub didn't answer the update check (HTTP %d)." = "GitHub не ответил на проверку обновлений (HTTP %d).";
+"GitHub's answer to the update check couldn't be read." = "Не удалось разобрать ответ GitHub на проверку обновлений.";

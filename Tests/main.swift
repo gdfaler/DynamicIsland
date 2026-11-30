@@ -198,8 +198,128 @@ do {
     let player = ScriptablePlayer(.music, runner: Denied(), isRunning: { true })
     var changes = 0
     player.onChange = { changes += 1 }
+    player.setRunning(true)
+    check(changes == 1 && player.hint != nil, "a refused reading publishes the hint by itself")
     player.togglePlayPause()
-    check(changes == 1 && player.hint != nil, "the real state is published again, with the reason")
+    check(changes == 2, "after a failed command the real state is published again")
+    player.setRunning(false)
+    check(player.hint == nil && changes == 3, "switching off takes the hint away")
+}
+
+// MARK: - Browser hint
+
+do {
+    final class Refused: ScriptRunning {
+        func run(_ source: String, cached: Bool, completion: @escaping (NSAppleEventDescriptor?, Int?) -> Void) {
+            completion(nil, -1743)
+        }
+    }
+    let source = BrowserSource(.safari, runner: Refused(), isRunning: { true })
+    var changes = 0
+    source.onChange = { changes += 1 }
+    source.setRunning(true)
+    check(changes == 1 && source.hint != nil, "a missing permission is announced")
+    source.setRunning(false)
+    check(source.hint == nil && changes == 2, "and withdrawn with the feature")
+}
+
+// MARK: - Several players on one page
+
+do {
+    func shown(_ media: String) -> Double { BrowserSource.parse(page(media).evaluateScript(BrowserSource.readJS).toString())!.duration }
+    func element(_ duration: Int, paused: Bool, muted: Bool = false) -> String {
+        "{paused:\(paused),ended:false,currentTime:5,duration:\(duration),muted:\(muted),volume:1,playbackRate:1}"
+    }
+    check(shown("[\(element(1000, paused: true)),\(element(100, paused: false))]") == 100, "playing beats a longer paused one")
+    check(shown("[\(element(100, paused: false)),\(element(30, paused: false))]") == 100, "among playing ones the longest")
+    check(shown("[\(element(100, paused: true)),\(element(900, paused: false, muted: true))]") == 100,
+          "a muted loop doesn't hide the paused video")
+    check(shown("[\(element(900, paused: false, muted: true))]") == 900, "a muted video alone is still shown")
+    let finished = "{paused:true,ended:true,currentTime:900,duration:900,volume:1}"
+    check(shown("[\(finished),\(element(100, paused: false, muted: true))]") == 100, "a finished clip ranks last")
+}
+
+// MARK: - Update check answers
+
+do {
+    let url = URL(string: "https://api.github.com/x")!
+    func answer(_ status: Int, _ body: String) -> Result<UpdateChecker.Release?, Error> {
+        UpdateChecker.interpret(data: Data(body.utf8),
+                                response: HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil),
+                                error: nil, current: "1.0")
+    }
+    func failed(_ result: Result<UpdateChecker.Release?, Error>) -> Bool { if case .failure = result { return true }; return false }
+    let release = "{\"tag_name\":\"v2.0\",\"html_url\":\"https://github.com/x\"}"
+    for status in [403, 404, 429, 500] { check(failed(answer(status, "{\"message\":\"no\"}")), "HTTP \(status) is a failure") }
+    check(failed(answer(200, "<html>")), "HTML is a failure")
+    check(failed(answer(500, release)), "the status counts even with a readable body")
+    check((try? answer(200, release).get())??.version == "2.0", "a newer release is found")
+    if case .success(nil) = answer(200, release.replacingOccurrences(of: "v2.0", with: "v1.0")) {} else {
+        check(false, "the same version means up to date")
+    }
+}
+
+// MARK: - The installer script, with stand-ins for open, pgrep and codesign
+
+do {
+    let files = FileManager.default
+    func install(opens: Bool = true, stays: Bool = true, copyable: Bool = true, quits: Bool = true)
+        -> (version: String, leftovers: [String], log: String, status: Int32) {
+        let root = files.temporaryDirectory.appendingPathComponent("island тест \(UUID().uuidString)")
+        defer { try? files.removeItem(at: root) }
+        let app = root.appendingPathComponent("Apps/DynamicIsland.app")
+        let work = root.appendingPathComponent("DynamicIslandUpdate-1")
+        let new = work.appendingPathComponent("DynamicIsland.app")
+        let tools = root.appendingPathComponent("tools")
+        for folder in [app, new, tools] { try! files.createDirectory(at: folder, withIntermediateDirectories: true) }
+        try! "old".write(to: app.appendingPathComponent("version"), atomically: true, encoding: .utf8)
+        try! "new".write(to: new.appendingPathComponent("version"), atomically: true, encoding: .utf8)
+        func tool(_ name: String, _ body: String) {
+            let file = tools.appendingPathComponent(name)
+            try! "#!/bin/sh\n\(body)\n".write(to: file, atomically: true, encoding: .utf8)
+            try! files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        }
+        // The "new app" is a sleep process; the stand-in pgrep reports it while it lives.
+        let pidFile = root.appendingPathComponent("pid").path
+        tool("open", """
+            [ "$1" = -n ] && shift
+            grep -q old "$1/version" && exit 0
+            [ \(opens ? 1 : 0) = 1 ] || exit 1
+            sleep \(stays ? "5" : "0.3") >/dev/null 2>&1 &
+            echo $! > "\(pidFile)"
+            """)
+        tool("pgrep", """
+            p=$(cat "\(pidFile)" 2>/dev/null) && kill -0 "$p" 2>/dev/null && echo "$p"
+            """)
+        tool("codesign", "exit \(copyable ? 0 : 1)")
+        let script = root.appendingPathComponent("swap.sh")
+        try! SelfUpdater.swapScript.write(to: script, atomically: true, encoding: .utf8)
+        let old = Process()    // stands for the running app
+        old.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        old.arguments = [quits ? "0" : "30"]
+        try! old.run()
+        if quits { old.waitUntilExit() }
+        defer { if !quits { old.terminate() } }
+        let log = root.appendingPathComponent("log")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = [script.path, String(old.processIdentifier), new.path, app.path, work.path]
+        process.environment = ["PATH": "\(tools.path):/usr/bin:/bin", "ISLAND_UPDATE_LOG": log.path,
+                               "ISLAND_QUIT_TRIES": "3", "ISLAND_LAUNCH_TRIES": "2", "ISLAND_SETTLE": "1"]
+        try! process.run()
+        process.waitUntilExit()
+        let version = (try? String(contentsOf: app.appendingPathComponent("version"), encoding: .utf8)) ?? "missing"
+        let leftovers = (try! files.contentsOfDirectory(atPath: app.deletingLastPathComponent().path))
+            .filter { $0 != "DynamicIsland.app" } + (files.fileExists(atPath: work.path) ? ["work"] : [])
+        return (version, leftovers, (try? String(contentsOf: log, encoding: .utf8)) ?? "", process.terminationStatus)
+    }
+    let good = install()
+    check(good.version == "new" && good.status == 0 && good.leftovers.isEmpty, "a good update replaces the app: \(good)")
+    for (name, result) in [("open fails", install(opens: false)), ("new one dies", install(stays: false)),
+                           ("copy is bad", install(copyable: false)), ("old one keeps running", install(quits: false))] {
+        check(result.version == "old" && result.status == 1 && result.leftovers.isEmpty && !result.log.isEmpty,
+              "\(name): the old version stays: \(result)")
+    }
 }
 
 // MARK: - Capture retry

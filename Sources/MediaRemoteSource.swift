@@ -14,7 +14,7 @@ final class MediaRemoteSource: MediaSource {
     private(set) var icon: NSImage?
     let canSkip = true
     private(set) var track: Track?
-    private(set) var hint: String?
+    private(set) var hint: String? { didSet { if hint != oldValue { onChange?() } } }
     var onChange: (() -> Void)?
 
     private var process: Process?
@@ -52,6 +52,8 @@ final class MediaRemoteSource: MediaSource {
         process.standardError = FileHandle.nullDevice
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            // End of file stays "readable" for ever: without this the handler would spin a core.
+            if data.isEmpty { handle.readabilityHandler = nil; return }
             DispatchQueue.main.async { self?.receive(data) }
         }
         process.terminationHandler = { [weak self] finished in
@@ -87,6 +89,7 @@ final class MediaRemoteSource: MediaSource {
         finished?.terminate()
         buffer.removeAll()
         restarts = 0
+        hint = nil
         update(nil)
     }
 

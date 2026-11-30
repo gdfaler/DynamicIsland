@@ -96,7 +96,8 @@ final class ScriptablePlayer: MediaSource {
     let icon: NSImage?
     let canSkip = true
     private(set) var track: Track?
-    private(set) var hint: String?
+    /// A change is published like a track change: the island shows the explanation right away.
+    private(set) var hint: String? { didSet { if hint != oldValue { onChange?() } } }
     var onChange: (() -> Void)?
 
     private let kind: Kind
@@ -140,6 +141,7 @@ final class ScriptablePlayer: MediaSource {
     func stop() {
         teardown.forEach { $0() }
         teardown = []
+        hint = nil
         update(nil)
     }
 
@@ -180,7 +182,7 @@ final class ScriptablePlayer: MediaSource {
     private func sync() {
         guard enabled, isRunning else { return }
         runner.run(stateScript) { [weak self] result, code in
-            guard let self else { return }
+            guard let self, self.enabled else { return }
             if code == -1743 { self.hint = Self.automationHint(self.kind.displayName) }
             guard let result else { return }
             guard result.numberOfItems >= 6 else { return self.update(nil) }
@@ -224,7 +226,7 @@ final class ScriptablePlayer: MediaSource {
     private func send(_ command: String) {
         guard isRunning else { return }
         runner.run("tell application id \"\(kind.bundleID)\" to \(command)", cached: false) { [weak self] _, code in
-            guard let self else { return }
+            guard let self, self.enabled else { return }
             guard let code else { return self.sync() }
             // The command failed: publish the real state again, so the island takes back its optimistic update.
             if code == -1743 { self.hint = Self.automationHint(self.kind.displayName) }
@@ -327,7 +329,8 @@ final class BrowserSource: MediaSource {
     }
     let canSkip = true
     private(set) var track: Track?
-    private(set) var hint: String?
+    /// A change is published like a track change: the island shows the explanation right away.
+    private(set) var hint: String? { didSet { if hint != oldValue { onChange?() } } }
     var onChange: (() -> Void)?
 
     // Polling adapts to the situation: very often while playing, often while paused (in case it resumes),
@@ -362,6 +365,7 @@ final class BrowserSource: MediaSource {
         timer?.invalidate()
         timer = nil
         needsPublish = false
+        hint = nil
         update(nil)
     }
 
@@ -389,7 +393,7 @@ final class BrowserSource: MediaSource {
             return
         }
         runner.run(queryScript) { [weak self] result, _ in
-            guard let self else { return }
+            guard let self, self.enabled else { return }
             if let best = self.pickTrack(from: result) {
                 self.hint = nil
                 self.jsConfirmed = true
@@ -476,7 +480,7 @@ final class BrowserSource: MediaSource {
     /// swallowed by `try`, so a separate probe without `try` finds out the reason.
     private func classifyEmpty() {
         runner.run(probeScript) { [weak self] _, code in
-            guard let self else { return }
+            guard let self, self.enabled else { return }
             if code == -1743 {
                 self.hint = ScriptablePlayer.automationHint(browser.name)
                 self.setPace(.blocked)      // access blocked — poll rarely
@@ -520,12 +524,14 @@ final class BrowserSource: MediaSource {
 
     // MARK: Scripts
 
-    /// Picks the page's main media element: the longest of the active ones (playing or already started).
-    /// This way a pause in the browser reads correctly, and a stray hidden video/ad doesn't pose as the track.
-    private static let pickBest = "var L=document.querySelectorAll('video,audio'),v=null,bs=-1;"
-        + "for(var i=0;i<L.length;i++){var m=L[i];"
-        + "if(!((!m.paused&&!m.ended)||m.currentTime>0))continue;"
-        + "var d=m.duration;if(!d||!isFinite(d))d=0.001;if(d>bs){v=m;bs=d;}}"
+    /// Picks the page's main media element among the active ones (playing or already started): first one that is
+    /// audibly playing, then a started and paused one, then a muted playing one (previews, background loops), then
+    /// a finished one; the longest wins within a group, so a short ad or stray clip doesn't pose as the track.
+    private static let pickBest = "var L=document.querySelectorAll('video,audio'),v=null,bs=-1,br=-1;"
+        + "for(var i=0;i<L.length;i++){var m=L[i],on=!m.paused&&!m.ended;"
+        + "if(!(on||m.currentTime>0))continue;"
+        + "var r=on?(m.muted||m.volume===0?1:3):(m.ended?0:2);"
+        + "var d=m.duration;if(!d||!isFinite(d))d=0.001;if(r>br||(r===br&&d>bs)){v=m;br=r;bs=d;}}"
 
     /// Reads the page state. No double quotes — so it nests inside an AppleScript string.
     /// The chosen element is tagged with a random key (`k`), so that commands find exactly it again.
