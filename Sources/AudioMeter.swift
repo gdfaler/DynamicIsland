@@ -7,6 +7,38 @@ import AVFoundation
 import Accelerate
 import ScreenCaptureKit
 
+/// When screen capture may be tried again after it failed or stopped.
+struct CaptureRetry {
+    /// The user said no (permission declined, or "Stop Sharing"): stay off until asked again.
+    private(set) var blocked = false
+    private var failures = 0
+    private var notBefore = Date.distantPast
+    private var startedAt: Date?
+
+    func allows(at now: Date = Date()) -> Bool { !blocked && now >= notBefore }
+
+    mutating func started(at now: Date = Date()) { startedAt = now }
+
+    /// Returns the delay before the next attempt, or nil if there should be none.
+    mutating func failed(_ error: Error, at now: Date = Date()) -> TimeInterval? {
+        let error = error as NSError
+        // SCStreamError: userDeclined (−3801), userStopped (−3817).
+        if error.domain == SCStreamErrorDomain && (error.code == -3801 || error.code == -3817) {
+            blocked = true
+            return nil
+        }
+        // A capture that ran for a while was healthy: start counting again.
+        if let startedAt, now.timeIntervalSince(startedAt) > 30 { failures = 0 }
+        startedAt = nil
+        let delay = min(pow(2, Double(failures)), 60)
+        failures += 1
+        notBefore = now.addingTimeInterval(delay)
+        return delay
+    }
+
+    mutating func reset() { self = CaptureRetry() }
+}
+
 final class AudioMeter: NSObject, ObservableObject, SCStreamOutput, SCStreamDelegate {
     static let bandCount = 5
     /// Band edges, Hz (bass → treble). Musical energy is mostly below ~10 kHz.
@@ -28,6 +60,8 @@ final class AudioMeter: NSObject, ObservableObject, SCStreamOutput, SCStreamDele
     private var running = false
     private var starting = false
     private var wantActive = false
+    /// Touched on the main thread only.
+    private var retry = CaptureRetry()
 
     private let fft = vDSP_create_fftsetup(vDSP_Length(log2(Float(AudioMeter.fftSize))), FFTRadix(kFFTRadix2))
     private var hann: [Float]
@@ -51,10 +85,13 @@ final class AudioMeter: NSObject, ObservableObject, SCStreamOutput, SCStreamDele
         if on { startCapture() } else { stopCapture() }
     }
 
+    /// The user asked for the visualizer again: forget an earlier refusal.
+    func resetRetry() { retry.reset() }
+
     // MARK: - Capture
 
     private func startCapture() {
-        guard !running, !starting else { return }
+        guard !running, !starting, retry.allows() else { return }
         starting = true
         Task { [weak self] in
             guard let self else { return }
@@ -79,12 +116,17 @@ final class AudioMeter: NSObject, ObservableObject, SCStreamOutput, SCStreamDele
                 self.stream = stream
                 self.running = true
                 self.starting = false
+                await MainActor.run { self.retry.started() }
                 if !self.wantActive { self.stopCapture() }    // turned off while capture was coming up
             } catch {
                 // Most often the "Screen Recording" permission isn't granted. Fall back to the animation silently.
-                self.starting = false
-                self.running = false
-                await MainActor.run { self.isReactive = false }
+                await MainActor.run {
+                    // Together with `failed`, so that nothing can start another attempt in between.
+                    self.starting = false
+                    self.running = false
+                    self.isReactive = false
+                    self.failed(error)
+                }
             }
         }
     }
@@ -103,11 +145,23 @@ final class AudioMeter: NSObject, ObservableObject, SCStreamOutput, SCStreamDele
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        running = false
-        self.stream = nil
-        DispatchQueue.main.async { if self.isReactive { self.isReactive = false } }
-        // Try again if it's still wanted (for example the display changed).
-        if wantActive { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.startCapture() } }
+        DispatchQueue.main.async {
+            // A stale report about a stream already replaced must not tear down the new one.
+            guard self.stream == nil || self.stream === stream else { return }
+            self.running = false
+            self.stream = nil
+            if self.isReactive { self.isReactive = false }
+            self.failed(error)
+        }
+    }
+
+    /// Try again if it's still wanted (for example the display changed), each time after a longer pause.
+    private func failed(_ error: Error) {
+        guard let delay = retry.failed(error) else { return }
+        // A touch later than the delay, so that `allows` is already true.
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.05) { [weak self] in
+            if self?.wantActive == true { self?.startCapture() }
+        }
     }
 
     // MARK: - Receiving audio

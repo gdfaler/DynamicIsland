@@ -158,5 +158,9 @@ final class MediaRemoteSource: MediaSource {
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try? process.run()
+        // The stream speaks only on changes: if play/pause did nothing, this takes back the optimistic update.
+        // Not for a seek: the bridge doesn't report small or paused ones, so republishing would undo a good seek.
+        guard command == "toggle" else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.onChange?() }
     }
 }

@@ -27,6 +27,8 @@ Quick type-check without building the app:
 swiftc -parse-as-library -typecheck -swift-version 5 -target arm64-apple-macos14.0 Sources/*.swift
 ```
 
+Regression checks (fakes stand in for the applications, no permissions are asked): `scripts/test.sh`.
+
 Layout check without clicking around: `ISLAND_SNAPSHOT_DIR=/some/dir DynamicIsland.app/Contents/MacOS/DynamicIsland`
 renders each island state to a PNG and quits.
 

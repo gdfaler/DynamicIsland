@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.2
+
+- **Spotify artwork** no longer disappears when the track changes.
+- **Browser controls** go to the tab and player the island is showing, not to the first one with media.
+- **Play/pause** returns to the real state if the command didn't work.
+- **Visualizer** stays off after "Stop Sharing" or a declined permission (switch it off and on to try again); other
+  capture failures are retried with a growing pause.
+- **Web players:** seeking in the browser is picked up, and the position follows the playback speed.
+
 ## 1.3.1
 
 - **Artwork.** A cover that isn't square (a video thumbnail) is shown whole in the middle of the square slot — not
