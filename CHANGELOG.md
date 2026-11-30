@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.3
+
+- **Safer updates.** The old version is kept until the new one has started and stayed up, and is put back otherwise.
+  This applies to updates made *from* this version on.
+- **Update check** no longer says "up to date" when GitHub refused or garbled the request.
+- **Pages with several players:** the one you can hear is shown, not the longest one.
+- **Permission hints** appear as soon as the problem is found and go away when the feature is switched off.
+- **Now Playing from any app** (experimental): no busy loop if its helper process closes the pipe.
+
 ## 1.3.2
 
 - **Spotify artwork** no longer disappears when the track changes.

@@ -174,22 +174,66 @@ final class SelfUpdater: NSObject, URLSessionDownloadDelegate {
         return process.terminationStatus
     }
 
-    /// Hands the swap to a shell script that outlives the app: it waits for this process to quit, moves the old
-    /// bundle aside, copies the new one in (putting the old one back if that fails) and opens the result.
+    /// The installer: arguments are the old app's PID, the new bundle, the installed bundle and the work folder.
+    /// The old version is removed only once the new one has started and stayed up; otherwise it is put back.
+    /// The outcome is appended to ~/Library/Logs/DynamicIsland-update.log. (The ISLAND_* variables are for tests.)
+    static let swapScript = """
+        #!/bin/sh
+        PID="$1"; NEW="$2"; APP="$3"; WORK="$4"
+        OLD="$APP.replaced-by-update"; STAGE="$APP.being-installed"
+        LOG="${ISLAND_UPDATE_LOG:-$HOME/Library/Logs/DynamicIsland-update.log}"
+        # Processes are told apart by PID, not by path: ps garbles non-ASCII paths in a GUI app's environment.
+        pids() { pgrep -x -U "$(id -u)" DynamicIsland; }
+        fresh() {
+            for p in $(pids); do case "$BEFORE" in *" $p "*) ;; *) echo "$p" ;; esac; done
+        }
+        finish() {
+            rm -rf "$STAGE"
+            case "$WORK" in */DynamicIslandUpdate-*) rm -rf "$WORK" ;; esac
+            echo "$(date '+%F %T') $1" >> "$LOG"
+            exit "$2"
+        }
+        restore() {
+            # A new copy that is still alive goes first: its bundle is about to be removed.
+            for p in $(fresh); do kill "$p"; sleep 1; kill -9 "$p" 2>/dev/null; done
+            rm -rf "$APP"
+            mv "$OLD" "$APP" || finish "$1 - FAILED to put the old version back, it is at $OLD" 1
+            open -n "$APP"
+            finish "restored the old version: $1" 1
+        }
+
+        for i in $(seq 1 ${ISLAND_QUIT_TRIES:-150}); do kill -0 "$PID" 2>/dev/null || break; sleep 0.2; done
+        kill -0 "$PID" 2>/dev/null && finish "not installed: the running app did not quit" 1
+        BEFORE=" $(pids | tr '\\n' ' ') "
+
+        # Copy next to the target and check the copy before touching what works.
+        rm -rf "$STAGE"
+        ditto "$NEW" "$STAGE" && codesign --verify --deep --strict "$STAGE" ||
+            { open "$APP"; finish "not installed: the new version could not be copied" 1; }
+        rm -rf "$OLD"
+        mv "$APP" "$OLD" || { open "$APP"; finish "not installed: the old version could not be moved" 1; }
+        # Interrupted from here on: never leave the install path empty.
+        trap '[ -e "$APP" ] || mv "$OLD" "$APP"' EXIT
+        trap 'exit 1' HUP INT TERM
+        mv "$STAGE" "$APP" || restore "the new one could not be put in place"
+        xattr -dr com.apple.quarantine "$APP" 2>/dev/null
+        open -n "$APP" || restore "the new one did not open"
+        NEWPID=""
+        for i in $(seq 1 ${ISLAND_LAUNCH_TRIES:-300}); do
+            NEWPID=$(fresh | head -n 1); [ -n "$NEWPID" ] && break; sleep 0.2
+        done
+        [ -n "$NEWPID" ] || restore "the new one did not start"
+        sleep ${ISLAND_SETTLE:-5}
+        kill -0 "$NEWPID" 2>/dev/null || restore "the new one did not stay running"
+        rm -rf "$OLD"
+        finish "installed" 0
+        """
+
+    /// Hands the swap to a shell script that outlives the app (`swapScript`).
     private func swapAndRestart(newApp: URL, in directory: URL) {
         onPhase?(.installing)
         let script = directory.appendingPathComponent("swap.sh")
-        let text = """
-            #!/bin/sh
-            PID="$1"; NEW="$2"; APP="$3"; WORK="$4"; OLD="$APP.replaced-by-update"
-            for i in $(seq 1 150); do kill -0 "$PID" 2>/dev/null || break; sleep 0.2; done
-            rm -rf "$OLD"
-            mv "$APP" "$OLD" || { open "$APP"; exit 1; }
-            if ditto "$NEW" "$APP"; then rm -rf "$OLD"; else rm -rf "$APP"; mv "$OLD" "$APP"; fi
-            xattr -dr com.apple.quarantine "$APP" 2>/dev/null
-            open "$APP"
-            case "$WORK" in */DynamicIslandUpdate-*) rm -rf "$WORK" ;; esac
-            """
+        let text = Self.swapScript
         do {
             try text.write(to: script, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)

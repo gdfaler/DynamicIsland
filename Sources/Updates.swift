@@ -65,15 +65,8 @@ final class UpdateChecker {
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("DynamicIsland/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: request) { [weak self] data, _, error in
-            let result: Result<Release?, Error>
-            if let error {
-                result = .failure(error)
-            } else if let data, let release = Self.parse(data) {
-                result = .success(Self.isNewer(release.version, than: Self.currentVersion) ? release : nil)
-            } else {
-                result = .success(nil)
-            }
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            let result = Self.interpret(data: data, response: response, error: error, current: Self.currentVersion)
             DispatchQueue.main.async {
                 guard let self else { return }
                 if case .failure = result {} else { self.defaults.set(Date(), forKey: "updateLastCheck") }
@@ -108,6 +101,29 @@ final class UpdateChecker {
     }
 
     // MARK: - Parsing
+
+    struct CheckFailure: LocalizedError, Equatable {
+        var errorDescription: String?
+    }
+
+    /// "Up to date" is only what a readable release says. A refusal or a garbled answer is a failure: it keeps the
+    /// update already found and isn't counted as a check.
+    static func interpret(data: Data?, response: URLResponse?, error: Error?,
+                          current: String) -> Result<Release?, Error> {
+        if let error { return .failure(error) }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 403 || status == 429 {
+            return .failure(CheckFailure(errorDescription: L("GitHub is limiting requests right now. Try again later.")))
+        }
+        guard status == 200 else {
+            let message = String(format: L("GitHub didn't answer the update check (HTTP %d)."), status)
+            return .failure(CheckFailure(errorDescription: message))
+        }
+        guard let data, let release = parse(data) else {
+            return .failure(CheckFailure(errorDescription: L("GitHub's answer to the update check couldn't be read.")))
+        }
+        return .success(isNewer(release.version, than: current) ? release : nil)
+    }
 
     private static func parse(_ data: Data) -> Release? {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

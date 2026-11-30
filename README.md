@@ -68,8 +68,8 @@ The island tells you when a new version is out (a green arrow with the version) 
 the arrow (or the chip in the expanded island, or *Update available…* in the menu), confirm, and the app downloads the
 release from this repository, checks it against the SHA-256 GitHub publishes for it, replaces itself and restarts. The
 check is one request to the public GitHub Releases API every 12 hours; turn it off with *Check for updates
-automatically*. Builds are self-signed, so macOS may ask for the Automation / Screen Recording permissions again after an
-update. A copy that can't modify its own folder (or a development build) is only pointed to the release page.
+automatically*. The old version is kept until the new one has started and stayed up, and is put back otherwise (the
+outcome is logged to `~/Library/Logs/DynamicIsland-update.log`). A copy that can't modify its own folder (or a development build) is only pointed to the release page.
 
 ## Build & run
 
