@@ -5,7 +5,7 @@ import Combine
 
 /// Something ongoing the collapsed island can show. The order is the default priority.
 enum Activity: CaseIterable, Equatable {
-    case music, timer, download
+    case music, timer, download, codex, shelf
 
     /// iPhone-style split: one activity stays in the island, the next one detaches into a bubble beside it.
     /// `promoted` is the one the user brought to the front by tapping its bubble.

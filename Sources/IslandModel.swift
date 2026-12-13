@@ -13,6 +13,7 @@ struct IslandAlert: Equatable {
         /// An update being installed: the download's percentage, or nil for the steps without one.
         case updating(percent: Int?)
         case downloaded(name: String)
+        case codexPermission, codexDone
     }
 
     var kind: Kind
@@ -28,6 +29,8 @@ struct IslandAlert: Equatable {
         case .update: return 5
         case .updating: return 6
         case .downloaded: return 7
+        case .codexPermission: return 8
+        case .codexDone: return 9
         }
     }
 
@@ -39,6 +42,7 @@ struct IslandAlert: Equatable {
         case .volume: return 84
         case .device(let name, _): return Self.textEar(name)
         case .downloaded(let name): return Self.textEar(name.isEmpty ? L("Downloaded") : name)
+        case .codexPermission, .codexDone: return 116
         case .timerDone: return 76
         case .update: return 96
         case .updating: return 104
@@ -51,12 +55,12 @@ struct IslandAlert: Equatable {
         return min(max(ceil(width), 30), 128) + 18
     }
 
-    var duration: TimeInterval {
+    var duration: TimeInterval? {
         switch kind {
         case .volume: return 1.6
         case .timerDone: return 6
         case .update: return 9
-        case .updating: return 4
+        case .updating: return nil
         case .downloaded: return 4
         default: return 3
         }
@@ -68,6 +72,7 @@ enum Presentation: Equatable {
     case compact
     case alert(IslandAlert)
     case expanded
+    case fileDrop
 }
 
 struct IslandLayout: Equatable {
@@ -88,6 +93,9 @@ final class IslandModel: ObservableObject {
     let power: PowerMonitor
     let timer: CountdownTimer
     let downloads: DownloadMonitor
+    let codex: CodexMonitor
+    let shelf: FileShelf
+    @Published private(set) var isFileTarget = false
     /// Sound level for the visualizer — capture turns on only while something is playing.
     let meter: AudioMeter
 
@@ -103,6 +111,7 @@ final class IslandModel: ObservableObject {
     @Published private(set) var isShown = true
     @Published private(set) var isExpanded = false
     @Published private(set) var isHovering = false
+    @Published private(set) var overBubble = false
     @Published private(set) var alert: IslandAlert?
     private let choice = ActivityChoice.shared
     private var rest = HoverRest()
@@ -120,7 +129,9 @@ final class IslandModel: ObservableObject {
     private var pendingDismissal: DispatchWorkItem?
 
     init(settings: Settings, media: NowPlaying, power: PowerMonitor, timer: CountdownTimer, downloads: DownloadMonitor,
-         meter: AudioMeter) {
+         codex: CodexMonitor, meter: AudioMeter, shelf: FileShelf = FileShelf()) {
+        self.shelf = shelf
+        self.codex = codex
         self.downloads = downloads
         self.settings = settings
         self.meter = meter
@@ -129,28 +140,27 @@ final class IslandModel: ObservableObject {
         self.timer = timer
         // The island's size depends on both the activities — their changes redraw the whole island.
         for source in [settings.objectWillChange, media.objectWillChange, power.objectWillChange, timer.objectWillChange,
-                       downloads.objectWillChange, ActivityChoice.shared.objectWillChange] {
+                       downloads.objectWillChange, codex.objectWillChange, shelf.objectWillChange,
+                       ActivityChoice.shared.objectWillChange] {
             source.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
         }
         // A choice made by tapping a bubble ends with the activity it was made for (checked after the change).
-        for source in [media.objectWillChange, timer.objectWillChange, downloads.objectWillChange] {
+        for source in [media.objectWillChange, timer.objectWillChange, downloads.objectWillChange, codex.objectWillChange, shelf.objectWillChange] {
             source.sink { [weak self] _ in DispatchQueue.main.async { self?.expireChoice() } }.store(in: &subscriptions)
         }
-        // Switching the visualizer back on is a fresh request, even if capture was refused or stopped before.
-        settings.$reactiveViz.dropFirst().removeDuplicates().filter { $0 }
-            .sink { [weak meter] _ in meter?.resetRetry() }.store(in: &subscriptions)
-        // Keep audio capture on only while a track is actually playing and the visualizer is enabled in settings.
-        for source in [media.objectWillChange, settings.objectWillChange] {
-            source.sink { [weak self] _ in DispatchQueue.main.async { self?.syncMeter() } }.store(in: &subscriptions)
-        }
+        codex.$status.dropFirst().sink { [weak self] status in
+            guard let self else { return }
+            switch self.alert?.kind {
+            case .codexPermission where status?.needsPermission != true, .codexDone where status != nil:
+                self.pendingDismissal?.cancel()
+                self.alert = nil
+            default: break
+            }
+        }.store(in: &subscriptions)
     }
 
     private func expireChoice() {
         choice.expire(live: liveActivities)
-    }
-
-    private func syncMeter() {
-        meter.setActive(settings.reactiveViz && media.track?.isPlaying == true)
     }
 
     // MARK: - State
@@ -168,11 +178,17 @@ final class IslandModel: ObservableObject {
         if musicIsLive { live.insert(.music) }
         if timer.isActive { live.insert(.timer) }
         if downloads.state != nil { live.insert(.download) }
+        if codex.status != nil { live.insert(.codex) }
+        if showsShelf { live.insert(.shelf) }
         return live
     }
 
     private var arrangement: (primary: Activity?, secondary: Activity?) {
-        Activity.arrange(live: liveActivities, promoted: choice.promoted)
+        var slots = Activity.arrange(live: liveActivities, promoted: choice.promoted)
+        if codex.status?.needsPermission == true, slots.primary != .codex {
+            slots.secondary = .codex
+        }
+        return slots
     }
 
     /// What the collapsed island itself shows.
@@ -193,6 +209,7 @@ final class IslandModel: ObservableObject {
     }
 
     var presentation: Presentation {
+        if isFileTarget && canReceiveFiles { return .fileDrop }
         if isExpanded { return .expanded }
         if let alert { return .alert(alert) }
         if primaryActivity != nil { return .compact }
@@ -215,44 +232,117 @@ final class IslandModel: ObservableObject {
         guard shown != isShown else { return }
         isShown = shown
         if !shown {
+            isFileTarget = false
+            pointerExited()
             pendingExpansion?.cancel()
             collapse()
         }
     }
 
+    // Each display previews its own drop. Only the references are shared.
+    var showsShelf: Bool { settings.fileShelf && !shelf.files.isEmpty }
+
+    var canReceiveFiles: Bool {
+        if case .updating = alert?.kind { return false }
+        return isShown && settings.fileShelf
+    }
+
+    /// Logical coordinates measured from the top center. Hover slop is not a drop target.
+    func containsFileDrop(_ point: CGPoint) -> Bool {
+        let box = layout
+        let bounds = CGRect(x: -box.width / 2, y: 0, width: box.width, height: box.height)
+        let outline = NotchShape(bottomRadius: box.bottomRadius, topFillet: box.topFillet)
+        if bounds.contains(point) && outline.path(in: bounds).contains(point) { return true }
+        guard bubble != nil else { return false }
+        let dx = point.x - (box.width / 2 + Self.bubbleGap + bubbleSize / 2)
+        return hypot(dx, point.y - notch.height / 2) <= bubbleSize / 2
+    }
+
+    func targetFiles(_ targeted: Bool) {
+        let target = targeted && canReceiveFiles
+        guard target != isFileTarget else { return }
+        isFileTarget = target
+        if target {
+            pendingExpansion?.cancel()
+            pendingCollapse?.cancel()
+        } else if !isHovering && isExpanded {
+            schedule(&pendingCollapse, after: 0.35) { [weak self] in self?.collapse() }
+        } else if !overBubble {
+            armExpansion()
+        }
+    }
+
+    @discardableResult
+    func receiveFiles(_ urls: [URL]) -> Bool {
+        defer { targetFiles(false) }
+        guard canReceiveFiles, shelf.add(urls) else { return false }
+        expand()
+        return true
+    }
+
+    var showsCodexPanel: Bool { alert?.kind == .codexDone || codex.status != nil }
+
+    // A completion is briefly visible even if a different chat is still running.
+    var codexPanelStatus: CodexStatus? { alert?.kind == .codexDone ? nil : codex.status }
+
     var expandedHeight: CGFloat {
         notch.height + (showsMusic ? MusicPanel.height : ClockPanel.height) + TimerPanel.height
             + (downloads.state != nil ? DownloadPanel.height : 0)
+            + (showsCodexPanel ? CodexPanel.height : 0)
+            + (showsShelf ? ShelfPanel.height : 0)
     }
 
     var layout: IslandLayout {
         // Under the cursor the island grows slightly — like the press response on iPhone.
-        let lift: CGFloat = isHovering ? 1 : 0
+        let lift: CGFloat = isHovering && !overBubble ? 1 : 0
         let base = notch.height + Self.drop
         switch presentation {
+        case .fileDrop:
+            // Keep the previous hit area inside the target when dragging onto an open panel or bubble.
+            let width = isExpanded ? Self.expandedWidth : max(Self.expandedWidth, notch.width + 2 * (alert?.earWidth ?? 0) + 24)
+            return IslandLayout(width: width, height: isExpanded ? expandedHeight : base + 56,
+                                bottomRadius: 22, topFillet: 7, isExpanded: isExpanded)
         case .expanded:
             return IslandLayout(width: Self.expandedWidth, height: expandedHeight,
-                                bottomRadius: 26, topFillet: 0, isExpanded: true)
+                                bottomRadius: 26, topFillet: 7, isExpanded: true)
         case .alert(let alert):
             return IslandLayout(width: notch.width + 2 * alert.earWidth + 8 * lift, height: base + 3 * lift,
-                                bottomRadius: 13, topFillet: 0, isExpanded: false)
+                                bottomRadius: 13, topFillet: 3 * lift, isExpanded: false)
         case .compact:
             let ear: CGFloat
             switch primaryActivity {
             case .timer: ear = 54
             case .download: ear = 50
+            case .shelf: ear = 42
+            case .codex: ear = 62
             default: ear = 36
             }
             return IslandLayout(width: notch.width + 2 * ear + 8 * lift, height: base + 3 * lift,
-                                bottomRadius: 13, topFillet: 0, isExpanded: false)
+                                bottomRadius: 13, topFillet: 3 * lift, isExpanded: false)
         case .idle:
             // Exactly the notch width and a touch below it — at rest it blends with the notch.
             return IslandLayout(width: notch.width + 16 * lift, height: base + 4 * lift,
-                                bottomRadius: 10, topFillet: 0, isExpanded: false)
+                                bottomRadius: 10, topFillet: 3 * lift, isExpanded: false)
         }
     }
 
     // MARK: - Cursor
+
+    // Native output menus and scrubbing may take the pointer beyond the island.
+    private var interacting = false
+
+    func beginInteraction() {
+        pendingCollapse?.cancel()
+        interacting = true
+    }
+
+    func endInteraction() {
+        guard interacting else { return }
+        interacting = false
+        if !isHovering && isExpanded && !isFileTarget {
+            schedule(&pendingCollapse, after: 0.35) { [weak self] in self?.collapse() }
+        }
+    }
 
     func pointerEntered() {
         guard !isHovering else { return }
@@ -260,17 +350,16 @@ final class IslandModel: ObservableObject {
         pendingCollapse?.cancel()
         guard !isExpanded else { return }
         haptic(.alignment)
-        if hoverExpands {
-            schedule(&pendingExpansion, after: 0.28) { [weak self] in self?.expand() }
-        }
+        armExpansion()
     }
 
     func pointerExited() {
         guard isHovering else { return }
         isHovering = false
+        overBubble = false
         rest.reset()
         pendingExpansion?.cancel()
-        if isExpanded {
+        if isExpanded && !isFileTarget && !interacting {
             schedule(&pendingCollapse, after: 0.35) { [weak self] in self?.collapse() }
         }
     }
@@ -278,6 +367,7 @@ final class IslandModel: ObservableObject {
     /// The bubble is for tapping: resting the cursor on it doesn't expand the island.
     func pointer(at location: CGPoint, overBubble: Bool) {
         pointer = location
+        if self.overBubble != overBubble { self.overBubble = overBubble }
         if overBubble {
             rest.hold(at: location)
             pendingExpansion?.cancel()
@@ -287,12 +377,13 @@ final class IslandModel: ObservableObject {
     }
 
     private func armExpansion() {
-        guard isHovering, !isExpanded, hoverExpands, !rest.isHolding else { return }
-        schedule(&pendingExpansion, after: 0.28) { [weak self] in self?.expand() }
+        guard isHovering, !isExpanded, !isFileTarget, hoverExpands, !rest.isHolding else { return }
+        schedule(&pendingExpansion, after: 0.28) { [weak self] in self?.userExpand() }
     }
 
-    /// Expanding asked for by hand (tap, long press, swipe down); install progress stays in view.
+    /// Check when the gesture or hover delay completes: an install may have begun in between.
     func userExpand() {
+        guard !isFileTarget else { return }
         if case .updating = alert?.kind { return }
         expand()
     }
@@ -358,15 +449,30 @@ final class IslandModel: ObservableObject {
 
     func collapse() {
         pendingCollapse?.cancel()
+        interacting = false
         isExpanded = false
     }
 
     // MARK: - Alerts
 
     func show(_ kind: IslandAlert.Kind) {
+        if case .updating = kind {
+            isFileTarget = false
+            pendingExpansion?.cancel()
+            if isExpanded { collapse() }
+        } else if case .updating = alert?.kind {
+            return
+        }
         let alert = IslandAlert(kind: kind)
         self.alert = alert
-        schedule(&pendingDismissal, after: alert.duration) { [weak self] in self?.alert = nil }
+        pendingDismissal?.cancel()
+        if let duration = alert.duration {
+            schedule(&pendingDismissal, after: duration) { [weak self] in self?.alert = nil }
+        }
+    }
+
+    func installationFailed() {
+        if case .updating = alert?.kind { alert = nil }
     }
 
     private func schedule(_ slot: inout DispatchWorkItem?, after delay: TimeInterval, _ action: @escaping () -> Void) {

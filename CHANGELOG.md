@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.0
+
+- Drag the timeline to seek in Music, Spotify and supported browsers. Pause and seek take priority over background checks.
+- The playhead holds its position while a web player buffers and resumes from the actual playback time.
+- Choose an audio output next to the battery in the expanded island. The current device has a checkmark.
+- Drop files and folders onto the shared shelf, then drag them to another app from either display.
+- See when Codex is working, needs approval or has finished with the optional [Codex integration](https://github.com/gdfaler/DynamicIsland/tree/v1.5.0#codex-activity).
+- The visualizer uses blurred cover colors and selectively brightens dark artwork.
+- Smoother hover transitions, better bubble placement on external displays and fewer redundant updates across screens.
+
 ## 1.4.0
 
 - Split island: with two activities at once the second one detaches into a bubble; click it to swap them.

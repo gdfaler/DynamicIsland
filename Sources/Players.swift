@@ -5,11 +5,16 @@ import AppKit
 
 /// What the sources need to run AppleScript — a protocol so tests can stand in for the real applications.
 protocol ScriptRunning: AnyObject {
-    /// `cached: false` for one-off scripts (commands carrying a position or an element key).
+    /// Reads can be cached. User controls take precedence over queued reads.
     func run(_ source: String, cached: Bool, completion: @escaping (NSAppleEventDescriptor?, Int?) -> Void)
+    func control(_ source: String, seek: Bool, completion: @escaping (NSAppleEventDescriptor?, Int?) -> Void)
 }
 
 extension ScriptRunning {
+    func control(_ source: String, seek: Bool, completion: @escaping (NSAppleEventDescriptor?, Int?) -> Void) {
+        run(source, cached: false, completion: completion)
+    }
+
     func run(_ source: String, completion: @escaping (NSAppleEventDescriptor?, Int?) -> Void) {
         run(source, cached: true, completion: completion)
     }
@@ -23,15 +28,55 @@ final class AppleScriptRunner: ScriptRunning {
 
     /// `code` is the AppleScript error number (nil if there's no error). −1743 = Automation not permitted.
     func run(_ source: String, cached: Bool, completion: @escaping (NSAppleEventDescriptor?, Int?) -> Void) {
-        ScriptThread.shared.async { [weak self] in
+        submit(source, kind: cached ? .read : .control, completion: completion)
+    }
+
+    func control(_ source: String, seek: Bool, completion: @escaping (NSAppleEventDescriptor?, Int?) -> Void) {
+        submit(source, kind: seek ? .seek(ObjectIdentifier(self)) : .control, completion: completion)
+    }
+
+    private var lastControl: (source: String, script: NSAppleScript)?
+    private func submit(_ source: String, kind: ScriptJobs.Kind,
+                        completion: @escaping (NSAppleEventDescriptor?, Int?) -> Void) {
+        ScriptThread.shared.async(kind) { [weak self] in
             guard let self else { return }
-            let script = self.compiled[source] ?? NSAppleScript(source: source)
-            if cached { self.compiled[source] = script }
+            let script: NSAppleScript?
+            if kind == .read {
+                script = self.compiled[source] ?? NSAppleScript(source: source)
+                // A buffering probe includes its current window and tab indices.
+                if self.compiled.count >= 8, self.compiled[source] == nil { self.compiled.removeAll() }
+                self.compiled[source] = script
+            } else if kind == .control, self.lastControl?.source == source {
+                script = self.lastControl?.script
+            } else {
+                script = NSAppleScript(source: source)
+                if kind == .control, let script { self.lastControl = (source, script) }
+            }
             var error: NSDictionary?
             let result = script?.executeAndReturnError(&error)
             let code = error?[NSAppleScript.errorNumber] as? Int
             DispatchQueue.main.async { completion(error == nil ? result : nil, code) }
         }
+    }
+}
+
+/// Preserve command order. Only a consecutive, not-yet-started seek to the same player
+/// can be superseded. Its callback is obsolete too, as the source tracks the newest request.
+struct ScriptJobs {
+    enum Kind: Equatable { case read, control, seek(ObjectIdentifier) }
+    private var jobs: [(Kind, () -> Void)] = []
+
+    mutating func append(_ kind: Kind, _ work: @escaping () -> Void) {
+        if case .seek = kind, let i = jobs.lastIndex(where: { $0.0 != .read }), jobs[i].0 == kind {
+            jobs[i] = (kind, work)
+        } else {
+            jobs.append((kind, work))
+        }
+    }
+
+    mutating func next() -> (() -> Void)? {
+        guard !jobs.isEmpty else { return nil }
+        return jobs.remove(at: jobs.firstIndex { $0.0 != .read } ?? 0).1
     }
 }
 
@@ -56,16 +101,32 @@ private final class ScriptThread: NSObject {
         }
     }
 
-    func async(_ block: @escaping () -> Void) {
-        perform(#selector(execute(_:)), on: thread, with: Holder(block), waitUntilDone: false,
-                modes: [RunLoop.Mode.default.rawValue])
+    private let lock = NSLock()
+    private var jobs = ScriptJobs()
+    private var scheduled = false
+
+    func async(_ kind: ScriptJobs.Kind, _ block: @escaping () -> Void) {
+        lock.lock()
+        jobs.append(kind, block)
+        let wake = !scheduled
+        scheduled = true
+        lock.unlock()
+        if wake {
+            perform(#selector(drain), on: thread, with: nil, waitUntilDone: false,
+                    modes: [RunLoop.Mode.default.rawValue])
+        }
     }
 
-    @objc private func execute(_ holder: Holder) { holder.block() }
-
-    private final class Holder: NSObject {
-        let block: () -> Void
-        init(_ block: @escaping () -> Void) { self.block = block }
+    @objc private func drain() {
+        // Avoid nested script execution if an Apple Event spins the run loop for its reply.
+        while true {
+            lock.lock()
+            let next = jobs.next()
+            if next == nil { scheduled = false }
+            lock.unlock()
+            guard let next else { return }
+            autoreleasepool { next() }
+        }
     }
 }
 
@@ -105,6 +166,8 @@ final class ScriptablePlayer: MediaSource {
     private let runningOverride: (() -> Bool)?
     private var enabled = false
     private var teardown: [() -> Void] = []
+    private var revision = 0
+    private var pendingControl = false
 
     /// `runner` and `isRunning` are replaced only in tests.
     init(_ kind: Kind, runner: ScriptRunning = AppleScriptRunner(), isRunning: (() -> Bool)? = nil) {
@@ -139,6 +202,8 @@ final class ScriptablePlayer: MediaSource {
     }
 
     func stop() {
+        revision &+= 1
+        pendingControl = false
         teardown.forEach { $0() }
         teardown = []
         hint = nil
@@ -161,6 +226,8 @@ final class ScriptablePlayer: MediaSource {
             update(nil)
             return
         }
+        // A queued seek or toggle will request fresh state when it completes.
+        if pendingControl, track?.title == title { return }
         // Show the title from the notification instantly, then refine position and artwork from the player.
         update(Self.quickTrack(title: title, artist: info["Artist"] as? String ?? "",
                                album: info["Album"] as? String ?? "", isPlaying: state == "Playing", previous: track))
@@ -175,16 +242,21 @@ final class ScriptablePlayer: MediaSource {
             quick.duration = previous.duration
             quick.elapsed = previous.position()
             quick.artworkURL = previous.artworkURL
+            quick.elementKey = previous.elementKey
         }
         return quick
     }
 
-    private func sync() {
+    private func sync(afterControl: Bool = false) {
         guard enabled, isRunning else { return }
+        let request = revision
         runner.run(stateScript) { [weak self] result, code in
-            guard let self, self.enabled else { return }
+            guard let self, self.enabled, self.revision == request else { return }
             if code == -1743 { self.hint = Self.automationHint(self.kind.displayName) }
-            guard let result else { return }
+            guard let result else {
+                if afterControl { self.onChange?() }
+                return
+            }
             guard result.numberOfItems >= 6 else { return self.update(nil) }
             self.hint = nil
             var new = Track(title: result.atIndex(1)?.stringValue ?? "",
@@ -193,7 +265,8 @@ final class ScriptablePlayer: MediaSource {
                             duration: (result.atIndex(4)?.doubleValue ?? 0) * self.kind.durationScale,
                             elapsed: result.atIndex(5)?.doubleValue ?? 0, stamp: Date(),
                             isPlaying: result.atIndex(6)?.booleanValue ?? false)
-            if self.kind.artworkIsURL { new.artworkURL = result.atIndex(7)?.stringValue ?? "" }
+            new.elementKey = result.atIndex(7)?.stringValue ?? ""
+            if self.kind.artworkIsURL { new.artworkURL = result.atIndex(8)?.stringValue ?? "" }
             self.update(new)
         }
     }
@@ -203,7 +276,17 @@ final class ScriptablePlayer: MediaSource {
     func togglePlayPause() { send("playpause") }
     func next() { send("next track") }
     func previous() { send(kind.previousCommand) }
-    func seek(to position: TimeInterval) { send("set player position to " + String(format: "%.2f", position)) }
+    func seek(to position: TimeInterval) {
+        guard position.isFinite, let key = track?.elementKey, !key.isEmpty else { return sync(afterControl: true) }
+        // The command may have waited in the queue across a track boundary.
+        let escaped = key.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let seconds = String(format: "%.2f", position)
+        send("""
+            considering case
+                if (id of current track as text) is "\(escaped)" then set player position to \(seconds)
+            end considering
+            """, seek: true)
+    }
     func activate() { NSRunningApplication.runningApplications(withBundleIdentifier: kind.bundleID).first?.activate() }
 
     func loadArtwork(for track: Track, completion: @escaping (NSImage?) -> Void) {
@@ -223,19 +306,24 @@ final class ScriptablePlayer: MediaSource {
         }
     }
 
-    private func send(_ command: String) {
-        guard isRunning else { return }
-        runner.run("tell application id \"\(kind.bundleID)\" to \(command)", cached: false) { [weak self] _, code in
-            guard let self, self.enabled else { return }
-            guard let code else { return self.sync() }
-            // The command failed: publish the real state again, so the island takes back its optimistic update.
+    private func send(_ command: String, seek: Bool = false) {
+        guard enabled, isRunning else { return }
+        revision &+= 1
+        let request = revision
+        pendingControl = true
+        let script = "tell application id \"\(kind.bundleID)\"\n\(command)\nend tell"
+        runner.control(script, seek: seek) { [weak self] _, code in
+            guard let self, self.enabled, self.revision == request else { return }
+            self.pendingControl = false
+            // An earlier control in the same burst may have succeeded. Read back
+            // the real state even on error before falling back to cached data.
             if code == -1743 { self.hint = Self.automationHint(self.kind.displayName) }
-            self.onChange?()
+            self.sync(afterControl: true)
         }
     }
 
     private var stateScript: String {
-        let fields = "name of t, artist of t, album of t, duration of t, player position, (player state is playing)"
+        let fields = "name of t, artist of t, album of t, duration of t, player position, (player state is playing), (id of t as text)"
             + (kind.artworkIsURL ? ", artwork url of t" : "")
         return """
             tell application id "\(kind.bundleID)"
@@ -335,19 +423,29 @@ final class BrowserSource: MediaSource {
 
     // Polling adapts to the situation: very often while playing, often while paused (in case it resumes),
     // rarely when there's nothing, and very rarely when access is blocked.
-    private enum Pace: TimeInterval { case playing = 2, paused = 3, idle = 8, blocked = 20 }
+    private enum Pace: TimeInterval {
+        case buffering = 0.3, longWait = 0.9, playing = 2, paused = 3, idle = 8, blocked = 20
+    }
 
     private let runner: ScriptRunning
     private let runningOverride: (() -> Bool)?
     /// Set when a command finishes: the next reading is published as it is, even if nothing seems to have changed,
     /// because the island has already shown the expected outcome.
     private var needsPublish = false
+    private var revision = 0
+    private var pendingControl = false
+    private var polling = false
+    private var refresh: DispatchWorkItem?
+    private var skippedTrack: String?
+    // A hint from AppleScript's own enumeration, never from page-provided text.
+    private var location: (window: Int, tab: Int)?
     private var timer: Timer?
     private var enabled = false
     private var pace: Pace = .idle
     /// Once we've confirmed that do JavaScript works, we no longer run the probe on every empty poll.
     private var jsConfirmed = false
     private var idlePolls = 0
+    private var launchObserver: NSObjectProtocol?
 
     func setRunning(_ on: Bool) {
         guard on != enabled else { return }
@@ -357,11 +455,28 @@ final class BrowserSource: MediaSource {
 
     func start() {
         jsConfirmed = false
-        setPace(.idle)
+        if runningOverride == nil {
+            launchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
+            ) { [weak self] note in
+                guard let self, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.bundleIdentifier == self.id else { return }
+                self.poll()
+            }
+        }
         poll()
     }
 
     func stop() {
+        if let launchObserver { NSWorkspace.shared.notificationCenter.removeObserver(launchObserver) }
+        launchObserver = nil
+        revision &+= 1
+        pendingControl = false
+        refresh?.cancel()
+        refresh = nil
+        polling = false
+        location = nil
+        skippedTrack = nil
         timer?.invalidate()
         timer = nil
         needsPublish = false
@@ -384,22 +499,56 @@ final class BrowserSource: MediaSource {
         runningOverride?() ?? !NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty
     }
 
-    func poll() {
-        guard enabled else { return }
+    func poll(verifySeek: Bool = false) {
+        guard enabled, !polling, !pendingControl else { return }
         guard isRunning else {
             hint = nil
             update(nil)
-            setPace(.idle)
+            // A closed browser has no timer. The workspace wakes us on launch.
+            timer?.invalidate()
+            timer = nil
             return
         }
-        runner.run(queryScript) { [weak self] result, _ in
-            guard let self, self.enabled else { return }
-            if let best = self.pickTrack(from: result) {
+        if timer == nil { setPace(.idle) }
+        let request = revision
+        polling = true
+        // During a stall, check only the selected tab. A moved tab or a
+        // different media element needs rediscovery via the normal scan.
+        let probe = verifySeek || (track?.isBuffering == true && !needsPublish) ? location : nil
+        let script = probe.map { tabScript(window: $0.window, tab: $0.tab) } ?? queryScript
+        runner.run(script) { [weak self] result, _ in
+            guard let self, self.enabled, self.revision == request else { return }
+            self.polling = false
+            let best: Track?
+            if probe != nil {
+                guard let json = result?.stringValue, let tab = Self.parse(json),
+                      tab.elementKey == self.track?.elementKey else {
+                    self.location = nil
+                    return self.poll()
+                }
+                best = tab
+            } else {
+                best = self.pickTrack(from: result)
+            }
+            defer {
+                // A web player can acknowledge Next before loading its new title.
+                if let old = self.skippedTrack {
+                    self.skippedTrack = nil
+                    if self.track == nil || self.track?.id == old {
+                        self.scheduleRefresh(after: 0.75, revision: request, skipped: old)
+                    }
+                }
+            }
+            if let best {
                 self.hint = nil
                 self.jsConfirmed = true
                 self.update(self.needsPublish ? best : Self.merged(old: self.track, new: best))
-                // While paused keep polling often — otherwise a resume in the browser wouldn't be noticed right away.
-                self.setPace(best.isPlaying ? .playing : .paused)
+                if best.isBuffering && self.location != nil {
+                    let waitingSince = self.track?.stamp ?? best.stamp
+                    self.setPace(best.stamp.timeIntervalSince(waitingSince) >= 6 ? .longWait : .buffering)
+                } else {
+                    self.setPace(best.isPlaying ? .playing : .paused)
+                }
             } else {
                 self.update(nil)
                 // Access is already confirmed — an empty reply means "nothing is playing"; run the probe only
@@ -417,11 +566,23 @@ final class BrowserSource: MediaSource {
     }
 
     private func pickTrack(from result: NSAppleEventDescriptor?) -> Track? {
+        location = nil
         guard let result, result.numberOfItems > 0 else { return nil }
-        let candidates = (1...result.numberOfItems).compactMap { index in
-            result.atIndex(index)?.stringValue.flatMap(Self.parse)
+        var candidates: [Track] = []
+        var positions: [String: (Int, Int)] = [:]
+        for i in 1...result.numberOfItems {
+            guard let item = result.atIndex(i) else { continue }
+            let row = item.descriptorType == typeAEList
+            guard let json = (row ? item.atIndex(3) : item)?.stringValue, let entry = Self.parse(json) else { continue }
+            candidates.append(entry)
+            if row, !entry.elementKey.isEmpty, let w = item.atIndex(1)?.int32Value, w > 0,
+               let t = item.atIndex(2)?.int32Value, t > 0 {
+                positions[entry.elementKey] = (Int(w), Int(t))
+            }
         }
-        return Self.choose(candidates, current: track?.elementKey ?? "")
+        let best = Self.choose(candidates, current: track?.elementKey ?? "")
+        if let best { location = positions[best.elementKey] }
+        return best
     }
 
     /// One tab's reply (the JSON made by `readJS`).
@@ -434,6 +595,7 @@ final class BrowserSource: MediaSource {
                           duration: object["dur"] as? Double ?? 0, elapsed: object["cur"] as? Double ?? 0,
                           stamp: Date(), isPlaying: object["playing"] as? Bool ?? false,
                           artworkURL: object["art"] as? String ?? "")
+        track.isBuffering = track.isPlaying && object["buffering"] as? Bool == true
         track.rate = min(max(object["rate"] as? Double ?? 1, 0), 16)
         track.elementKey = validKey(object["k"] as? String ?? "")
         return track
@@ -457,11 +619,13 @@ final class BrowserSource: MediaSource {
     /// each poll. A seek, a change of speed or of state takes the new reading.
     static func merged(old: Track?, new: Track) -> Track {
         guard let old, old.id == new.id, old.elementKey == new.elementKey,
-              old.isPlaying == new.isPlaying, old.rate == new.rate else { return new }
+              old.isPlaying == new.isPlaying, old.isBuffering == new.isBuffering,
+              old.rate == new.rate else { return new }
         var merged = new
         let drift = abs(old.position(at: new.stamp) - new.elapsed)
-        // While paused the position doesn't move on its own, so even a small difference is a seek.
-        if drift <= (new.isPlaying ? 3 : 0.5) {
+        // Keep a stable anchor for clock jitter, but never hide a stall inside
+        // the tolerance or discard a new target while the clock is stopped.
+        if drift <= (new.isAdvancing ? 0.5 : 0) {
             merged.elapsed = old.elapsed
             merged.stamp = old.stamp
         }
@@ -479,8 +643,9 @@ final class BrowserSource: MediaSource {
     /// Empty reply: either nothing really plays, or a permission is missing. Per-tab errors in the main query are
     /// swallowed by `try`, so a separate probe without `try` finds out the reason.
     private func classifyEmpty() {
+        let request = revision
         runner.run(probeScript) { [weak self] _, code in
-            guard let self, self.enabled else { return }
+            guard let self, self.enabled, self.revision == request, self.track == nil else { return }
             if code == -1743 {
                 self.hint = ScriptablePlayer.automationHint(browser.name)
                 self.setPace(.blocked)      // access blocked — poll rarely
@@ -499,37 +664,60 @@ final class BrowserSource: MediaSource {
     // MARK: Control
 
     func togglePlayPause() { command(Self.toggleJS) }
-    func next() { command(Self.clickJS(Self.nextSelectors)) }
-    func previous() { command(Self.clickJS(Self.prevSelectors)) }
-    func seek(to position: TimeInterval) { command("v.currentTime=\(String(format: "%.2f", position));") }
+    func next() { command(Self.clickJS(Self.nextSelectors), skip: true) }
+    func previous() { command(Self.clickJS(Self.prevSelectors), skip: true) }
+    func seek(to position: TimeInterval) { command(Self.seekJS(position), seek: true) }
     func activate() { NSRunningApplication.runningApplications(withBundleIdentifier: id).first?.activate() }
     func loadArtwork(for track: Track, completion: @escaping (NSImage?) -> Void) { completion(nil) }
 
     /// Sends an action to the element the island is showing, and to nothing else.
-    private func command(_ action: String) {
+    private func command(_ action: String, seek: Bool = false, skip: Bool = false) {
+        guard enabled, isRunning else { return poll() }
         guard let key = track?.elementKey, !key.isEmpty else {
-            // Nothing addressable (e.g. a page with only mediaSession): take back the optimistic update.
             needsPublish = true
             return poll()
         }
-        runner.run(controlScript(Self.controlJS(action, key: key)), cached: false) { [weak self] _, _ in
-            guard let self, self.enabled else { return }
+        revision &+= 1
+        let request = revision
+        polling = false
+        refresh?.cancel()
+        refresh = nil
+        skippedTrack = skip ? track?.id : nil
+        pendingControl = true
+        runner.control(controlScript(Self.controlJS(action, key: key)), seek: seek) { [weak self] reply, _ in
+            guard let self, self.enabled, self.revision == request else { return }
+            self.pendingControl = false
             self.needsPublish = true
-            // The command took effect on the page — re-read quickly instead of waiting for the next poll.
-            for delay in [0.4, 1.2] {
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.poll() }
-            }
+            // A burst of scrub events gets one reconciliation, after the last command.
+            guard reply?.stringValue == "1" else { return self.poll() }
+            self.scheduleRefresh(after: 0.18, revision: request, verifySeek: seek)
         }
     }
 
+    private func scheduleRefresh(after delay: TimeInterval, revision request: Int, skipped: String? = nil, verifySeek: Bool = false) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.revision == request else { return }
+            if let skipped {
+                guard self.track == nil || self.track?.id == skipped else { return }
+            } else if !self.needsPublish { return }
+            self.poll(verifySeek: verifySeek)
+        }
+        refresh = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     // MARK: Scripts
+
+    static func seekJS(_ position: TimeInterval) -> String {
+        "v.currentTime=\(String(format: "%.2f", position));v.__islandStart=v.paused&&v.currentTime===0;"
+    }
 
     /// Picks the page's main media element among the active ones (playing or already started): first one that is
     /// audibly playing, then a started and paused one, then a muted playing one (previews, background loops), then
     /// a finished one; the longest wins within a group, so a short ad or stray clip doesn't pose as the track.
     private static let pickBest = "var L=document.querySelectorAll('video,audio'),v=null,bs=-1,br=-1;"
         + "for(var i=0;i<L.length;i++){var m=L[i],on=!m.paused&&!m.ended;"
-        + "if(!(on||m.currentTime>0))continue;"
+        + "if(!(on||m.currentTime>0||m.__islandStart))continue;"
         + "var r=on?(m.muted||m.volume===0?1:3):(m.ended?0:2);"
         + "var d=m.duration;if(!d||!isFinite(d))d=0.001;if(r>br||(r===br&&d>bs)){v=m;br=r;bs=d;}}"
 
@@ -538,12 +726,14 @@ final class BrowserSource: MediaSource {
     static let readJS = "(function(){" + pickBest
         + "var ms=navigator.mediaSession,md=ms&&ms.metadata;if(!v&&!md)return '';"
         + "var playing=v?(!v.paused&&!v.ended):(ms&&ms.playbackState==='playing');"
-        + "var cur=v?v.currentTime:0,dur=v&&isFinite(v.duration)?v.duration:0;if(!playing&&!(cur>0))return '';"
+        // During a seek WebKit may still report HAVE_ENOUGH_DATA for the old range.
+        + "var buffering=!!(v&&playing&&(v.seeking||v.readyState<3));"
+        + "var cur=v?v.currentTime:0,dur=v&&isFinite(v.duration)?v.duration:0;if(!playing&&!(cur>0)&&!(v&&v.__islandStart))return '';"
         + "if(v&&!v.__island)v.__island=Math.random().toString(36).slice(2,12);"
         + "var art='';if(md&&md.artwork&&md.artwork.length)art=md.artwork[md.artwork.length-1].src;"
         + "var t=md&&md.title?md.title:document.title;"
         + "return JSON.stringify({t:t,a:md&&md.artist?md.artist:'',al:md&&md.album?md.album:'',"
-        + "art:art,cur:cur,dur:dur,playing:playing,rate:v?v.playbackRate:1,k:v?v.__island:''});})()"
+        + "art:art,cur:cur,dur:dur,playing:playing,buffering:buffering,rate:v?v.playbackRate:1,k:v?v.__island:''});})()"
 
     /// Runs `action` on the tagged element `v`; returns '' in every tab that doesn't hold it.
     static func controlJS(_ action: String, key: String) -> String {
@@ -553,8 +743,8 @@ final class BrowserSource: MediaSource {
     }
 
     /// Toggles playback only on a tab that has running or already-started media.
-    static let toggleJS = "if(v.paused&&!(v.currentTime>0&&!v.ended))return '';"
-        + "if(v.paused){v.play();}else{v.pause();}"
+    static let toggleJS = "if(v.paused&&!v.__islandStart&&!(v.currentTime>0&&!v.ended))return '';"
+        + "if(v.paused){v.play();}else{v.pause();}v.__islandStart=v.paused&&!v.ended&&v.currentTime===0;"
 
     // Forward/back buttons in the players of popular sites (YouTube, YouTube Music, SoundCloud, Spotify, etc.).
     private static let nextSelectors = [".ytp-next-button", "ytmusic-player-bar .next-button", ".next-button",
@@ -572,15 +762,28 @@ final class BrowserSource: MediaSource {
             + "if(e){var r=e.getBoundingClientRect();if(r.width>0&&r.height>0){e.click();return '1';}}}return '';"
     }
 
+    private func tabScript(window: Int, tab: Int) -> String {
+        """
+        tell application id "\(id)"
+            set tb to tab \(tab) of window \(window)
+            return (\(browser.run(Self.readJS))) as text
+        end tell
+        """
+    }
+
     private var queryScript: String {
         """
         set out to {}
+        set wi to 0
         tell application id "\(id)"
             repeat with w in windows
+                set wi to wi + 1
+                set ti to 0
                 repeat with tb in tabs of w
+                    set ti to ti + 1
                     try
                         set r to (\(browser.run(Self.readJS)))
-                        if r is not "" and r is not missing value then set end of out to (r as text)
+                        if r is not "" and r is not missing value then set end of out to {wi, ti, r as text}
                     end try
                 end repeat
             end repeat
@@ -589,18 +792,30 @@ final class BrowserSource: MediaSource {
         """
     }
 
-    /// Offers the script to every tab until the one holding the element answers.
+    /// Try the last known address first. A tab may have moved, so both paths still
+    /// require the random element key before touching any media.
     private func controlScript(_ js: String) -> String {
-        """
+        let run = browser.run(js)
+        let direct = location.map { address in
+            """
+            try
+                set tb to tab \(address.tab) of window \(address.window)
+                if (\(run)) is "1" then return "1"
+            end try
+            """
+        } ?? ""
+        return """
             tell application id "\(id)"
+                \(direct)
                 repeat with w in windows
                     repeat with tb in tabs of w
                         try
-                            if (\(browser.run(js))) is "1" then return
+                            if (\(run)) is "1" then return "1"
                         end try
                     end repeat
                 end repeat
             end tell
+            return ""
             """
     }
 

@@ -32,6 +32,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let power = PowerMonitor()
     private let audio = AudioMonitor()
     private let timer = CountdownTimer()
+    private let codex = CodexMonitor()
+    private let shelf = FileShelf()
     private let downloads = DownloadMonitor()
     private let meter = AudioMeter()
     private let updates = UpdateChecker()
@@ -43,6 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var controller: IslandController?
     private var statusItem: NSStatusItem?
     private var settingsWatch: AnyCancellable?
+    private var visualizerWatch: AnyCancellable?
 
     private let toggles: [(title: String, key: ReferenceWritableKeyPath<Settings, Bool>)] = [
         (L("Music (Music, Spotify)"), \.music),
@@ -52,6 +55,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         (L("Charging & low battery"), \.power),
         (L("Volume"), \.volume),
         (L("Audio devices"), \.devices),
+        (L("Codex activity"), \.codex),
+        (L("File shelf"), \.fileShelf),
         (L("Download progress"), \.downloads),
         (L("Expand on hover"), \.expandOnHover),
         (L("Trackpad haptics"), \.haptics),
@@ -61,17 +66,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         (L("Menu bar icon"), \.menuBarIcon),
     ]
     /// How many leading toggles concern the island's content; the rest concern its behavior.
-    private static let contentToggles = 8
+    private static let contentToggles = 10
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         menu.delegate = self
         let controller = IslandController(settings: settings, menu: menu) { [self] in
             let model = IslandModel(settings: settings, media: media, power: power, timer: timer,
-                                    downloads: downloads, meter: meter)
+                                    downloads: downloads, codex: codex, meter: meter, shelf: shelf)
             model.openUpdate = { [weak self] in self?.installUpdate() }
             return model
         }
         self.controller = controller
+        codex.onPermission = { [weak self] in self?.controller?.show(.codexPermission) }
+        codex.onFinish = { [weak self] in self?.controller?.show(.codexDone) }
 
         if let dir = ProcessInfo.processInfo.environment["ISLAND_SNAPSHOT_DIR"] {
             if let primary = controller.primary {
@@ -94,6 +101,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.controller?.show(kind)
             }
         }
+        // One capture per app, independent of display count and scrubber refreshes.
+        visualizerWatch = settings.$reactiveViz
+            .removeDuplicates()
+            .handleEvents(receiveOutput: { [weak self] enabled in
+                if enabled { self?.meter.resetRetry() }
+            })
+            .combineLatest(media.$track.map { $0?.isPlaying == true }.removeDuplicates()) { $0 && $1 }
+            .removeDuplicates()
+            .sink { [weak self] active in self?.meter.setActive(active) }
         power.start()
         audio.start()
         updates.onPendingChange = { [weak self] release in
@@ -114,6 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         installer.onFailure = { [weak self] message in
             self?.lastShownPercent = -1
+            self?.controller?.installationFailed()
             self?.offerReleasePage(title: L("Couldn't install the update"), detail: message)
         }
         updates.onNewVersion = { [weak self] release in
@@ -132,6 +149,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func applySettings() {
         media.configure(localPlayers: settings.music, web: settings.web, anyApp: settings.anyApp)
         downloads.setEnabled(settings.downloads)
+        if !settings.fileShelf, !shelf.files.isEmpty { shelf.remove(shelf.files) }
+        codex.setEnabled(settings.codex)
         controller?.applyFullscreenBehavior()
         controller?.place()
         settings.updateCheck ? updates.start() : updates.stop()
