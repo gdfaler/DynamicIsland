@@ -23,8 +23,8 @@ extension NSScreen {
     /// 1 up to a 2048 pt-wide display, growing with it up to 1.4 (a 2560 pt monitor gets 1.25).
     var autoScale: CGFloat { min(max(frame.width / 2048, 1), 1.4) }
 
-    /// The size of a virtual notch on a display without one: the menu bar's height, a width in proportion to the display.
+    /// The size of a virtual notch on a display without one: leave breathing room around the 20 pt cover, with a width in proportion to the display.
     var virtualNotch: CGSize {
-        CGSize(width: min(max((frame.width * 0.065).rounded(), 130), 190), height: NSStatusBar.system.thickness)
+        CGSize(width: min(max((frame.width * 0.065).rounded(), 130), 190), height: max(27, NSStatusBar.system.thickness))
     }
 }

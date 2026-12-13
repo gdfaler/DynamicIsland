@@ -19,17 +19,21 @@ struct Track: Equatable {
     var elapsed: TimeInterval
     var stamp: Date
     var isPlaying: Bool
+    /// A web player can be playing but waiting for frames. Keep its pause button
+    /// and source priority, while holding the playhead at the last reported time.
+    var isBuffering = false
+    var isAdvancing: Bool { isPlaying && !isBuffering && rate > 0 }
     /// Artwork URL (Spotify, web) — stays empty when the artwork arrives as an image instead.
     var artworkURL: String = ""
     /// Playback speed (web players); the position is extrapolated at this rate.
     var rate: Double = 1
-    /// Web only: which media element on which page this is — commands go to it.
+    /// Native track ID or browser media element key, used to target control commands.
     var elementKey: String = ""
 
     var id: String { [title, artist, album].joined(separator: "\u{1}") }
 
     func position(at date: Date = Date()) -> TimeInterval {
-        let raw = isPlaying ? elapsed + date.timeIntervalSince(stamp) * rate : elapsed
+        let raw = isAdvancing ? elapsed + date.timeIntervalSince(stamp) * rate : elapsed
         return duration > 0 ? min(max(raw, 0), duration) : max(raw, 0)
     }
 }
@@ -78,8 +82,19 @@ final class NowPlaying: ObservableObject {
     @Published private(set) var hint: String?
     /// Setup hint when a source is enabled but not reporting anything yet.
     @Published private(set) var setupHint: String?
-    /// Position while the user is dragging the scrubber.
-    @Published var scrubPosition: TimeInterval?
+    /// A drag must not seek a different track, browser tab or source after a handoff.
+    struct PlaybackID: Equatable {
+        var source: String
+        var track: String
+        var element: String
+    }
+    var playbackID: PlaybackID? {
+        guard let active, let track else { return nil }
+        return PlaybackID(source: active.id, track: track.id, element: track.elementKey)
+    }
+
+    // The experimental bridge spawns a process per action. Only send the final position there.
+    var supportsLiveSeek: Bool { active !== systemSource && (track?.duration ?? 0) > 0 }
 
     private let music = ScriptablePlayer(.music)
     private let spotify = ScriptablePlayer(.spotify)
@@ -102,7 +117,7 @@ final class NowPlaying: ObservableObject {
         self.fetchArtwork = fetchArtwork
         sources = custom ?? [music, spotify] + browsers + [systemSource]
         for source in sources {
-            source.onChange = { [weak self] in self?.recompute() }
+            source.onChange = { [weak self, weak source] in self?.recompute(changed: source) }
         }
     }
 
@@ -117,7 +132,7 @@ final class NowPlaying: ObservableObject {
 
     // MARK: - Choosing the active source
 
-    private func recompute() {
+    private func recompute(changed: MediaSource? = nil) {
         for source in sources {
             let playing = source.track?.isPlaying ?? false
             if playing && !(wasPlaying[source.id] ?? false) { startedPlaying[source.id] = Date() }
@@ -143,14 +158,20 @@ final class NowPlaying: ObservableObject {
         } else {
             chosen = candidates.first { $0.track != nil }
         }
+        let switched = active !== chosen
         active = chosen
+        let name = chosen?.displayName ?? "Music"
+        if activeName != name { activeName = name }
+        if activeIcon !== chosen?.icon { activeIcon = chosen?.icon }
+        let skip = chosen?.canSkip ?? true
+        if canSkip != skip { canSkip = skip }
+        let problem = chosen?.track != nil ? chosen?.hint : nil
+        if hint != problem { hint = problem }
+        let setup = sources.first { $0.track == nil && $0.hint != nil }?.hint
+        if setupHint != setup { setupHint = setup }
 
-        activeName = chosen?.displayName ?? "Music"
-        activeIcon = chosen?.icon
-        canSkip = chosen?.canSkip ?? true
-        hint = chosen?.track != nil ? chosen?.hint : nil
-        setupHint = sources.first { $0.track == nil && $0.hint != nil }?.hint
-
+        // Unrelated sources may refresh while a control is in flight. Don't roll back the UI.
+        guard switched || changed == nil || changed === chosen else { return }
         let shown = chosen?.track
         var key: String?
         if let shown, let chosen { key = [chosen.id, shown.id, shown.artworkURL].joined(separator: "\u{2}") }
@@ -176,20 +197,22 @@ final class NowPlaying: ObservableObject {
     // MARK: - State (also used by the layout snapshots)
 
     func present(_ new: Track?) {
-        if new?.id != track?.id { scrubPosition = nil }
+        guard new != track else { return }
+        let wasPlaying = track?.isPlaying
         track = new
-        lingerEnd?.cancel()
+        if new?.isPlaying == true || new == nil {
+            lingerEnd?.cancel()
+            lingerEnd = nil
+        }
         guard let new else {
-            artwork = nil
-            backdrop = nil
+            if artwork != nil { setArtwork(nil) }
             artworkKey = nil
-            accent = .white
-            isLive = false
+            if isLive { isLive = false }
             return
         }
         if new.isPlaying {
-            isLive = true
-        } else if isLive {
+            if !isLive { isLive = true }
+        } else if isLive && wasPlaying == true {
             let item = DispatchWorkItem { [weak self] in self?.isLive = false }
             lingerEnd = item
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.pauseLinger, execute: item)
@@ -212,10 +235,11 @@ final class NowPlaying: ObservableObject {
     // MARK: - Control (goes to the active source)
 
     func togglePlayPause() {
-        guard let active, var current = active.track else { return }
+        guard let active, var current = track else { return }
         // The button responds immediately, without waiting for the player's reply.
-        current.elapsed = current.position()
-        current.stamp = Date()
+        let now = Date()
+        current.elapsed = current.position(at: now)
+        current.stamp = now
         current.isPlaying.toggle()
         present(current)
         active.togglePlayPause()
@@ -225,8 +249,11 @@ final class NowPlaying: ObservableObject {
     func previous() { active?.previous() }
 
     func seek(to position: TimeInterval) {
-        guard let active, var current = active.track else { return }
+        guard let active, var current = track, position.isFinite, current.duration > 0 else { return }
+        let position = min(max(position, 0), current.duration)
         current.elapsed = position
+        // Do not count time spent waiting for a web seek to be confirmed.
+        if active is BrowserSource { current.isBuffering = true }
         current.stamp = Date()
         present(current)
         active.seek(to: position)

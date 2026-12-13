@@ -105,3 +105,23 @@
 "Download progress" = "Ход загрузок";
 "Files going to the Downloads folder, from apps that report their progress to macOS." = "Файлы, загружаемые в папку «Загрузки», из программ, которые сообщают macOS о ходе загрузки.";
 "Activities" = "Активности";
+
+"Codex activity" = "Активность Codex";
+"Shows work and approval requests from the optional Codex hooks." = "Показывает ход работы и запросы разрешений после подключения обработчиков Codex.";
+"Review request" = "Нужен ответ";
+"Working" = "В работе";
+"Finished" = "Завершено";
+
+/* File shelf */
+"File shelf" = "Полка для файлов";
+"Drag files onto the island and out again. Only references are kept until you quit." = "Переносите файлы через остров. Ссылки на них хранятся до выхода из приложения.";
+"Drop files here" = "Перетащите файлы сюда";
+"Drag all files" = "Перетащить все файлы";
+"Previous file" = "Предыдущий файл";
+"Next file" = "Следующий файл";
+"Remove from shelf" = "Убрать с полки";
+
+/* Audio output menu */
+"Audio output" = "Вывод звука";
+"No audio outputs available" = "Нет доступных устройств";
+"Output unavailable" = "Выход недоступен";

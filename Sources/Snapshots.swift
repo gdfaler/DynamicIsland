@@ -72,6 +72,41 @@ enum Snapshots {
                 model.downloads.preview(nil)
                 model.show(.downloaded(name: "Xcode_26.xip"))
             }),
+            ("22-codex", {
+                model.swipe(.up)
+                model.codex.receive(CodexEvent(kind: .start, key: "preview"))
+            }),
+            ("23-codex-split", {
+                model.media.present(track)
+                model.media.setArtwork(sampleArtwork())
+            }),
+            ("24-codex-permission", {
+                model.codex.receive(CodexEvent(kind: .permission, key: "preview"))
+            }),
+            ("25-codex-expanded", {
+                model.timer.start(minutes: 5)
+                model.downloads.preview(DownloadState(count: 1, percent: 42, name: "Xcode_26.xip"))
+                model.expand()
+            }),
+            ("26-codex-done", {
+                model.collapse()
+                model.codex.receive(CodexEvent(kind: .stop, key: "preview"))
+            }),
+            ("27-shelf-target", {
+                model.swipe(.up)
+                model.targetFiles(true)
+            }),
+            ("28-shelf-expanded", {
+                model.pointerEntered()
+                model.receiveFiles([Bundle.main.bundleURL, Bundle.main.bundleURL.deletingLastPathComponent()])
+            }),
+            ("29-shelf-compact", {
+                model.pointerExited()
+                model.collapse()
+                model.timer.cancel()
+                model.media.present(nil)
+                model.downloads.preview(nil)
+            }),
         ]
         func step() {
             guard let (name, action) = steps.popFirst() else { return NSApp.terminate(nil) }

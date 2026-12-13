@@ -11,11 +11,12 @@ enum Palette {
 }
 
 enum Motion {
-    /// Expanding is springy with a slight overshoot; collapsing is calm.
-    static let open = Animation.spring(response: 0.42, dampingFraction: 0.74)
-    static let close = Animation.spring(response: 0.36, dampingFraction: 0.9)
-    /// The island appearing on or leaving a display: grows out of (and shrinks back into) its notch.
-    static let presence = Animation.spring(response: 0.55, dampingFraction: 0.8)
+    // Keep the response to a passing cursor shorter than the hover delay.
+    static let hover = Animation.spring(response: 0.20, dampingFraction: 0.88)
+    static let resize = Animation.spring(response: 0.32, dampingFraction: 0.88)
+    static let open = Animation.spring(response: 0.40, dampingFraction: 0.82)
+    static let close = Animation.spring(response: 0.31, dampingFraction: 0.94)
+    static let presence = Animation.spring(response: 0.34, dampingFraction: 0.87)
 }
 
 /// 75 → "1:15", 3725 → "1:02:05".
@@ -75,28 +76,23 @@ struct NotchShape: Shape {
     }
 }
 
-/// The island's content appears and disappears by blurring and shrinking slightly.
-private struct Dissolve: ViewModifier {
-    var hidden: Bool
-
-    func body(content: Content) -> some View {
-        content
-            .opacity(hidden ? 0 : 1)
-            .blur(radius: hidden ? 7 : 0)
-            .scaleEffect(hidden ? 0.88 : 1, anchor: .top)
-    }
-}
-
 extension AnyTransition {
-    static let islandContent = AnyTransition.modifier(active: Dissolve(hidden: true), identity: Dissolve(hidden: false))
+    // Let the previous row clear first. Keep text at its native scale throughout.
+    static let islandContent = AnyTransition.asymmetric(
+        insertion: .opacity.combined(with: .offset(y: -5))
+            .animation(.easeOut(duration: 0.18).delay(0.055)),
+        removal: .opacity.animation(.easeOut(duration: 0.095))
+    )
 }
 
 struct IslandButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .contentShape(Rectangle())
-            .scaleEffect(configuration.isPressed ? 0.84 : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.91 : 1)
             .opacity(configuration.isPressed ? 0.55 : 1)
-            .animation(.spring(response: 0.25, dampingFraction: 0.6), value: configuration.isPressed)
+            .animation(.spring(response: 0.22, dampingFraction: 0.78), value: configuration.isPressed)
     }
 }

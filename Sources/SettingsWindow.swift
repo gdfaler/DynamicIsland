@@ -222,6 +222,12 @@ struct SettingsView: View {
                 Text(L("Alerts"))
             }
             Section {
+                SettingToggle(title: L("Codex activity"),
+                              detail: L("Shows work and approval requests from the optional Codex hooks."),
+                              isOn: $settings.codex)
+                SettingToggle(title: L("File shelf"),
+                              detail: L("Drag files onto the island and out again. Only references are kept until you quit."),
+                              isOn: $settings.fileShelf)
                 SettingToggle(title: L("Download progress"),
                               detail: L("Files going to the Downloads folder, from apps that report their progress to macOS."),
                               isOn: $settings.downloads)

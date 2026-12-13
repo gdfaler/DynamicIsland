@@ -11,6 +11,36 @@ final class IslandPanel: NSPanel {
 }
 
 final class IslandHostingView: NSHostingView<IslandView> {
+    // Only accept file URLs over the visible island, never over the transparent canvas.
+    var acceptsFilesAt: ((NSPoint) -> Bool)?
+
+    private func canDrop(_ sender: NSDraggingInfo) -> Bool {
+        sender.draggingSourceOperationMask.contains(.copy)
+            && !(sender.draggingSource is ShelfDragSource)
+            && rootView.model.canReceiveFiles
+            && acceptsFilesAt?(sender.draggingLocation) == true
+            && sender.draggingPasteboard.availableType(from: [.fileURL]) != nil
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        draggingUpdated(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let accepted = canDrop(sender)
+        rootView.model.targetFiles(accepted)
+        return accepted ? .copy : []
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) { rootView.model.targetFiles(false) }
+    override func draggingEnded(_ sender: NSDraggingInfo) { rootView.model.targetFiles(false) }
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { canDrop(sender) }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard canDrop(sender) else { rootView.model.targetFiles(false); return false }
+        return rootView.model.receiveFiles(FileShelf.read(sender.draggingPasteboard))
+    }
+
     // The island's buttons work on the first click even though the app isn't active.
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
@@ -20,7 +50,7 @@ final class IslandHostingView: NSHostingView<IslandView> {
 /// The window is always one size — with room for the expanded island — and the island draws and animates inside it.
 /// Clicks outside the island pass through the window: it accepts the mouse only while the cursor is over the island.
 final class IslandWindow {
-    private static let canvas = CGSize(width: 560, height: 320)
+    private static let canvas = CGSize(width: 560, height: 356)
     private var canvas: CGSize { CGSize(width: Self.canvas.width * model.scale, height: Self.canvas.height * model.scale) }
 
     let panel: IslandPanel
@@ -50,6 +80,16 @@ final class IslandWindow {
         host.sizingOptions = []
         host.safeAreaRegions = []
         panel.contentView = host
+        host.registerForDraggedTypes([.fileURL])
+        host.acceptsFilesAt = { [weak self] point in
+            guard let self, self.panel.isVisible else { return false }
+            let frame = self.panel.frame
+            let local = CGPoint(x: (point.x - frame.width / 2) / self.model.scale,
+                                y: (frame.height - point.y) / self.model.scale)
+            let inside = self.model.containsFileDrop(local)
+            if inside { self.watchHover() }
+            return inside
+        }
     }
 
     func applyFullscreenBehavior() {
@@ -120,6 +160,7 @@ final class IslandWindow {
         let location = NSEvent.mouseLocation
         let overBubble = bubbleRect?.contains(location) ?? false
         let inside = overBubble || islandRect.contains(location)
+        if model.isFileTarget && (!inside || !model.canReceiveFiles) { model.targetFiles(false) }
         if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
         if inside != model.isHovering {
             if inside {
@@ -158,6 +199,7 @@ final class IslandController {
     private let menu: NSMenu
     private var windows: [CGDirectDisplayID: IslandWindow] = [:]
     private var monitors: [Any] = []
+    private var installation: IslandAlert.Kind?
     private var swipe = SwipeRecognizer()
     /// The display the island follows in `.follow` mode, and the one it's about to move to.
     private var followed: CGDirectDisplayID?
@@ -202,7 +244,13 @@ final class IslandController {
 
     /// An alert goes to every display's island; only the visible ones show it.
     func show(_ kind: IslandAlert.Kind) {
+        if case .updating = kind { installation = kind }
         windows.values.forEach { $0.model.show(kind) }
+    }
+
+    func installationFailed() {
+        installation = nil
+        windows.values.forEach { $0.model.installationFailed() }
     }
 
     /// Matches the windows to the connected displays, fits each to its notch and re-decides which carries the island.
@@ -215,6 +263,7 @@ final class IslandController {
         for screen in screens {
             let window = windows[screen.displayID] ?? {
                 let window = IslandWindow(model: makeModel(), displayID: screen.displayID)
+                if let installation { window.model.show(installation) }
                 window.applyFullscreenBehavior()
                 windows[screen.displayID] = window
                 return window

@@ -4,7 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
-swiftc -swift-version 5 -target arm64-apple-macos14.0 \
-    Sources/{Players,NowPlaying,MediaRemoteSource,AudioMeter,Backdrop,Localization,Updates,SelfUpdater,Activities,Downloads,Countdown}.swift Tests/main.swift \
-    -o "$out/tests"
-"$out/tests"
+sources=()
+for file in Sources/*.swift; do
+    if [[ "$file" != Sources/App.swift ]]; then sources+=("$file"); fi
+done
+swiftc -swift-version 5 -target arm64-apple-macos14.0 "${sources[@]}" Tests/main.swift -o "$out/tests"
+"$out/tests" -haptics NO -reactiveViz NO -expandOnHover YES -fileShelf YES

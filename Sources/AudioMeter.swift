@@ -56,6 +56,17 @@ final class AudioMeter: NSObject, ObservableObject, SCStreamOutput, SCStreamDele
     private var floor = [Float](repeating: 1, count: bandCount)
 
     private let queue = DispatchQueue(label: "island.audio")
+    // The sample queue owns its buffer and receives only the current stream's frames.
+    private weak var sampleStream: SCStream?
+    private var receivedFrames = false
+
+    private func processSamples(from stream: SCStream?) {
+        queue.async { [weak self] in
+            self?.sampleStream = stream
+            self?.pending.removeAll(keepingCapacity: true)
+            self?.receivedFrames = false
+        }
+    }
     private var stream: SCStream?
     private var running = false
     private var starting = false
@@ -66,7 +77,7 @@ final class AudioMeter: NSObject, ObservableObject, SCStreamOutput, SCStreamDele
     private let fft = vDSP_create_fftsetup(vDSP_Length(log2(Float(AudioMeter.fftSize))), FFTRadix(kFFTRadix2))
     private var hann: [Float]
     private var pending: [Float] = []
-    private var sampleRate: Float = 48000
+    private let sampleRate: Float = 48000
 
     override init() {
         hann = [Float](repeating: 0, count: Self.fftSize)
@@ -81,6 +92,7 @@ final class AudioMeter: NSObject, ObservableObject, SCStreamOutput, SCStreamDele
     }
 
     func setActive(_ on: Bool) {
+        guard on != wantActive else { return }
         wantActive = on
         if on { startCapture() } else { stopCapture() }
     }
@@ -90,15 +102,22 @@ final class AudioMeter: NSObject, ObservableObject, SCStreamOutput, SCStreamDele
 
     // MARK: - Capture
 
+    private enum CaptureError: Error { case noDisplay }
+
     private func startCapture() {
         guard !running, !starting, retry.allows() else { return }
         starting = true
-        Task { [weak self] in
+        Task { @MainActor [weak self] in
             guard let self else { return }
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-                guard let display = content.displays.first, self.wantActive else {
+                guard self.wantActive else {
                     self.starting = false
+                    return
+                }
+                guard let display = content.displays.first else {
+                    self.starting = false
+                    self.failed(CaptureError.noDisplay)
                     return
                 }
                 let config = SCStreamConfiguration()
@@ -112,44 +131,43 @@ final class AudioMeter: NSObject, ObservableObject, SCStreamOutput, SCStreamDele
                                       configuration: config, delegate: self)
                 try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: self.queue)
                 try await stream.startCapture()
-                self.sampleRate = Float(config.sampleRate)
                 self.stream = stream
+                self.processSamples(from: stream)
                 self.running = true
                 self.starting = false
-                await MainActor.run { self.retry.started() }
+                self.retry.started()
                 if !self.wantActive { self.stopCapture() }    // turned off while capture was coming up
             } catch {
                 // Most often the "Screen Recording" permission isn't granted. Fall back to the animation silently.
-                await MainActor.run {
-                    // Together with `failed`, so that nothing can start another attempt in between.
-                    self.starting = false
-                    self.running = false
-                    self.isReactive = false
-                    self.failed(error)
-                }
+                self.starting = false
+                self.running = false
+                self.isReactive = false
+                self.failed(error)
             }
         }
     }
 
     private func stopCapture() {
         running = false
+        processSamples(from: nil)
         let dying = stream
         stream = nil
-        Task { try? await dying?.stopCapture() }
+        if let dying { Task { try? await dying.stopCapture() } }
         lock.lock()
         levels = [Float](repeating: 0, count: Self.bandCount)
         ceil = [Float](repeating: 0, count: Self.bandCount)
         floor = [Float](repeating: 1, count: Self.bandCount)
         lock.unlock()
-        DispatchQueue.main.async { if self.isReactive { self.isReactive = false } }
+        if isReactive { isReactive = false }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         DispatchQueue.main.async {
             // A stale report about a stream already replaced must not tear down the new one.
-            guard self.stream == nil || self.stream === stream else { return }
+            guard self.stream === stream else { return }
             self.running = false
             self.stream = nil
+            self.processSamples(from: nil)
             if self.isReactive { self.isReactive = false }
             self.failed(error)
         }
@@ -167,7 +185,7 @@ final class AudioMeter: NSObject, ObservableObject, SCStreamOutput, SCStreamDele
     // MARK: - Receiving audio
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .audio, running, let mono = Self.monoSamples(from: sampleBuffer) else { return }
+        guard type == .audio, stream === sampleStream, let mono = Self.monoSamples(from: sampleBuffer) else { return }
         pending.append(contentsOf: mono)
         guard pending.count >= Self.fftSize else { return }
         let frame = Array(pending.suffix(Self.fftSize))
@@ -196,7 +214,12 @@ final class AudioMeter: NSObject, ObservableObject, SCStreamOutput, SCStreamDele
         lock.unlock()
 
         // Reactive = capture is running and delivering frames (in silence the bars simply drop, not fake motion).
-        if !isReactive { DispatchQueue.main.async { self.isReactive = true } }
+        if !receivedFrames {
+            receivedFrames = true
+            DispatchQueue.main.async { [weak self] in
+                if self?.stream === stream { self?.isReactive = true }
+            }
+        }
     }
 
     /// Averages the channels into mono Float32 from a ScreenCaptureKit buffer.

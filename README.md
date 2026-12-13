@@ -18,14 +18,22 @@ Native SwiftUI, documented system facilities by default (one clearly labelled ex
 ## Features
 
 - 🎵 **Music from several sources** — Music, Spotify, and the **browser (Safari, Chrome, Brave, Edge, Arc: YouTube, YouTube Music, SoundCloud, etc.)**. The one that started playing most recently becomes active.
-- 🎚 **Playback control** — play/pause, scrub, next/previous track right from the island.
+- 🎚 **Playback control** — pause, resume and skip from the island. Drag the timeline to seek as you move in Music,
+  Spotify and supported browsers. The playhead waits while a web player buffers. The experimental system player seeks on release.
+- **Audio output** — open the island and click the audio icon beside the battery to choose a connected macOS
+  output. The current device has a checkmark. The island leaves each device’s volume settings alone.
 - 📊 **A visualizer driven by the real sound** — the bars dance to the spectrum of the music that's playing (FFT via vDSP), the bars are cut out of the track's artwork blurred beyond recognition, so each cover gives its own colors.
 - 🫧 **Split island** — with two things going on at once (say, music and a timer), the second one detaches into a
   bubble beside the island, as on iPhone; click the bubble to swap them.
+- **File shelf** — drag files or folders from Finder onto the island, then drag the name or icon to another app.
+  Use the arrows to browse, the stack to drag everything, and × to remove a reference. All displays share one shelf.
+  A completed copy releases its references. Cancelling keeps them. Originals stay in place. Disabling File shelf
+  or quitting clears the in-memory list.
 - 👆 **Trackpad gestures** — swipe sideways over the island for the next/previous track (or to swap the two
   activities), down to expand, up to collapse or dismiss an alert.
 - ⬇️ **Download progress** — for files going to Downloads from apps that report their progress to macOS (the same
   thing the Dock shows).
+- **Codex activity** (optional) — see when Codex is working, needs approval or has finished. See [setup](#codex-activity).
 - ⏱ **Timer** — quick-start for 1–45 minutes, with a sound and a pop-out alert when it finishes.
 - 🔋 **Alerts** — charger plugged in, low battery (20/10/5 %), volume change, output-device change (headphones, AirPods, speaker, HDMI…).
 - 🖱 **Expand on hover** or by clicking — a panel with the player, clock and timer.
@@ -97,6 +105,26 @@ to the signature, not the path, so they won't fall off.
 Prebuilt `.dmg`/`.zip` builds are on the Releases page (`./package.sh` makes them). The app isn't notarized:
 on first launch right-click → Open, or run `xattr -cr /Applications/DynamicIsland.app`.
 
+## Codex activity
+
+With DynamicIsland 1.5.0 or later, run `./scripts/codex-hooks.py install` from the source checkout. This step requires
+the Command Line Tools and Python 3. In Codex, review the five new commands in **Settings → Hooks** or enter
+`/hooks` in the CLI, then start a new turn. The command compiles a local relay under `$CODEX_HOME/dynamicisland`
+(default `~/.codex/dynamicisland`), backs up an existing `hooks.json`, and keeps unrelated hooks.
+Use `./scripts/codex-hooks.py remove` to disconnect, or hide it in DynamicIsland under **Settings → Content**.
+
+The [Codex hooks](https://learn.chatgpt.com/docs/hooks) send JSON to the relay on standard input.
+It posts only the event type and a hashed session/turn key over macOS distributed notifications.
+No prompts, commands, replies or paths are forwarded or saved. These notifications are local and
+unauthenticated, for display only. The relay never approves requests. Respond in Codex.
+
+`UserPromptSubmit` starts a spinner. `PermissionRequest` highlights a request until the next
+`PostToolUse` for that turn or its end. Parallel tool calls in the same turn can clear the hint early.
+Each `Stop` shows “Finished” for that turn, even if the island restarted mid-turn or other chats are active.
+It signals the end of a turn regardless of outcome. Duplicate notifications are suppressed.
+`Interrupt` clears silently. If a client disappears, entries expire after one hour without events.
+The app must be running to receive events. No transcript polling or completion percentage is involved.
+
 ## Experimental: Now Playing from any app
 
 Off by default (Settings → Content). macOS doesn't give third-party apps the system's "Now Playing", so by default the
@@ -128,6 +156,7 @@ macOS doesn't give third-party apps the system's locked-down "Now Playing", so t
   track-change notification (`com.apple.Music.playerInfo`, `com.spotify.client.PlaybackStateChanged`).
 - **Safari / web** — the public `do JavaScript`: the island reads `navigator.mediaSession` and the
   `<video>/<audio>` tags straight from the page, and skips tracks with the site player's own buttons.
+  Commands try the last known tab first and check the media element key again if the tab moved.
 - **Visualizer** — system audio via **ScreenCaptureKit**, spectrum computed with **vDSP** (FFT), 5 bands
   (bass → treble) normalized by span so they don't stick at the maximum.
 - **Battery/power** — IOKit Power Sources; **volume/devices** — CoreAudio; all notification-driven, no polling.
@@ -146,10 +175,14 @@ Sources/
   Players.swift        sources: Music/Spotify (AppleScript) and Safari/Chromium browsers (JavaScript hook)
   AudioMeter.swift     audio capture (ScreenCaptureKit) + spectrum (vDSP)
   Audio.swift          volume and output devices (CoreAudio)
+  OutputPicker.swift   native audio output menu
   Power.swift          battery and power (IOKit)
   Countdown.swift      the timer
   Components.swift     equalizer (bars masked by the blurred artwork), battery, artwork, etc.
   Backdrop.swift       the artwork blurred for the visualizer
+  FileShelf.swift      temporary file references, drag source and drop feedback
+  CodexEvent.swift     optional local relay and event format
+  CodexMonitor.swift   Codex activity and completion alerts
   Localization.swift   L() — string lookup
   Activities.swift     what the collapsed island shows (split island) and swipe recognition
   Downloads.swift      download progress published by other apps (NSProgress)
@@ -164,8 +197,8 @@ MakeIcon.swift         the app-icon generator
 ## Limitations
 
 - On displays without a cutout the island is a virtual one (a black pill over the menu bar that shows only when active or hovered).
-- The signature is self-signed (local) — the app isn't notarized; it's distributed as source for a self-build.
-- "Now Playing" from apps without an AppleScript interface and outside Safari isn't visible to the island (a macOS limitation).
+- The app is self-signed and distributed without Apple notarization.
+- Players outside Music, Spotify and supported browsers require the optional experimental Now Playing integration.
 
 ## Contributing
 

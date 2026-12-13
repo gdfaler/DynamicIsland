@@ -16,10 +16,17 @@ struct ExpandedView: View {
     var body: some View {
         VStack(spacing: 0) {
             StatusStrip(model: model)
+            if model.showsShelf {
+                ShelfPanel(shelf: model.shelf)
+                    .transition(.islandContent)
+            }
             if model.showsMusic, let track = model.media.track {
-                MusicPanel(media: model.media, meter: model.meter, track: track)
+                MusicPanel(model: model, track: track)
             } else {
                 ClockPanel(hint: model.media.setupHint)
+            }
+            if model.showsCodexPanel {
+                CodexPanel(status: model.codexPanelStatus)
             }
             if let download = model.downloads.state {
                 DownloadPanel(download: download)
@@ -31,7 +38,7 @@ struct ExpandedView: View {
     }
 }
 
-/// The strip at notch level: the music source on the left, the battery charge on the right.
+/// The strip at notch level: the music source on the left, output selection and battery on the right.
 struct StatusStrip: View {
     @ObservedObject var model: IslandModel
 
@@ -60,20 +67,32 @@ struct StatusStrip: View {
                 }
             }
             Spacer(minLength: 0)
-            if model.power.hasBattery {
-                HStack(spacing: 5) {
-                    if model.power.isPluggedIn {
-                        Image(systemName: "bolt.fill").font(.system(size: 10)).foregroundStyle(Palette.green)
+            HStack(spacing: 5) {
+                OutputPicker(model: model).frame(width: 24, height: min(24, model.notch.height))
+                if model.power.hasBattery {
+                    ViewThatFits(in: .horizontal) {
+                        battery(showPercent: true)
+                        battery(showPercent: false)
                     }
-                    Text("\(model.power.percent) %").monospacedDigit()
-                    BatteryGlyph(percent: model.power.percent, color: batteryColor)
                 }
             }
+            .frame(maxWidth: (IslandModel.expandedWidth - model.notch.width) / 2 - 20, alignment: .trailing)
         }
         .font(.system(size: 12, weight: .medium))
         .foregroundStyle(Palette.secondary)
         .lineLimit(1)
         .frame(height: model.notch.height)
+    }
+
+    private func battery(showPercent: Bool) -> some View {
+        HStack(spacing: 3) {
+            if model.power.isPluggedIn {
+                Image(systemName: "bolt.fill").font(.system(size: 10)).foregroundStyle(Palette.green)
+            }
+            if showPercent { Text("\(model.power.percent) %").monospacedDigit() }
+            BatteryGlyph(percent: model.power.percent, color: batteryColor)
+        }
+        .fixedSize()
     }
 
     private var batteryColor: Color {
@@ -85,8 +104,8 @@ struct StatusStrip: View {
 struct MusicPanel: View {
     static let height: CGFloat = 146
 
-    @ObservedObject var media: NowPlaying
-    var meter: AudioMeter
+    @ObservedObject var model: IslandModel
+    private var media: NowPlaying { model.media }
     var track: Track
 
     var body: some View {
@@ -104,12 +123,13 @@ struct MusicPanel: View {
                 }
                 .lineLimit(1)
                 Spacer(minLength: 8)
-                EqualizerBars(meter: meter, color: media.accent, image: media.backdrop, isPlaying: track.isPlaying)
+                EqualizerBars(meter: model.meter, color: media.accent, image: media.backdrop,
+                              isPlaying: model.isShown && track.isAdvancing)
                     .frame(width: 30, height: 20)
             }
             .padding(.top, 8)
 
-            ProgressRow(media: media, track: track)
+            ProgressRow(model: model, track: track)
                 .padding(.top, 12)
 
             if let hint = media.hint {
@@ -138,20 +158,55 @@ struct MusicPanel: View {
                 .font(.system(size: size))
                 .foregroundStyle(.white)
                 .frame(width: 40, height: 36)
-                .contentTransition(.symbolEffect(.replace))
+                .contentTransition(.identity)
         }
         .buttonStyle(IslandButtonStyle())
     }
 }
 
-/// The scrubber with elapsed and remaining time.
+/// Keep pointer motion local to one scrubber. Dispatch immediately, at most every
+/// 120 ms during a long drag, then send the exact release position without a delay.
+final class ScrubSession: ObservableObject {
+    @Published private(set) var position: TimeInterval?
+    private var target: NowPlaying.PlaybackID?
+    private var lastSent: TimeInterval?
+    private var lastTime = -Double.infinity
+
+    func move(to fraction: Double, in media: NowPlaying, final: Bool,
+              now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        defer { if final { reset() } }
+        guard let id = media.playbackID, let duration = media.track?.duration, duration > 0,
+              duration.isFinite, fraction.isFinite else { return }
+        if target == nil { target = id }
+        guard target == id else { return }
+        let value = min(max(fraction, 0), 1) * duration
+        if position != value { position = value }
+        guard final || (media.supportsLiveSeek && now - lastTime >= 0.12) else { return }
+        // A quick tap needs one command. After a hold the player has advanced.
+        let advanced = final && media.track?.isPlaying == true && now - lastTime >= 0.12
+        if let lastSent, abs(lastSent - value) < 0.005 && !advanced { return }
+        lastTime = now
+        lastSent = value
+        media.seek(to: value)
+    }
+
+    func reset() {
+        if position != nil { position = nil }
+        target = nil
+        lastTime = -Double.infinity
+        lastSent = nil
+    }
+}
+
 struct ProgressRow: View {
-    @ObservedObject var media: NowPlaying
+    let model: IslandModel
     var track: Track
+    @StateObject private var scrub = ScrubSession()
+    @GestureState private var dragging = false
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            let position = media.scrubPosition ?? track.position(at: context.date)
+        TimelineView(.animation(minimumInterval: 1, paused: !track.isAdvancing || dragging)) { context in
+            let position = scrub.position ?? track.position(at: max(track.stamp, context.date))
             HStack(spacing: 8) {
                 Text(fmtClock(position)).frame(width: 40, alignment: .leading)
                 scrubber(position)
@@ -163,23 +218,36 @@ struct ProgressRow: View {
             .foregroundStyle(Palette.secondary)
         }
         .frame(height: 16)
+        .onChange(of: dragging) { _, active in
+            if !active { finish() }
+        }
+        .onDisappear { if scrub.position != nil { finish() } }
+    }
+
+    private func finish() {
+        scrub.reset()
+        model.endInteraction()
     }
 
     private func scrubber(_ position: TimeInterval) -> some View {
         GeometryReader { geometry in
             LevelBar(fraction: track.duration > 0 ? position / track.duration : 0,
-                     height: media.scrubPosition == nil ? 5 : 8)
+                     height: dragging ? 8 : 5)
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
-                .animation(.easeOut(duration: 0.15), value: media.scrubPosition == nil)
+                .transaction { $0.animation = nil }
                 .gesture(DragGesture(minimumDistance: 0)
+                    .updating($dragging) { _, state, _ in state = true }
                     .onChanged { drag in
                         guard track.duration > 0, geometry.size.width > 0 else { return }
-                        media.scrubPosition = min(max(drag.location.x / geometry.size.width, 0), 1) * track.duration
+                        model.beginInteraction()
+                        scrub.move(to: drag.location.x / geometry.size.width, in: model.media, final: false)
                     }
-                    .onEnded { _ in
-                        if let target = media.scrubPosition { media.seek(to: target) }
-                        media.scrubPosition = nil
+                    .onEnded { drag in
+                        if geometry.size.width > 0 {
+                            scrub.move(to: drag.location.x / geometry.size.width, in: model.media, final: true)
+                        }
+                        finish()
                     })
         }
     }
@@ -309,5 +377,38 @@ struct TimerPanel: View {
                 .background(Palette.chip, in: Circle())
         }
         .buttonStyle(IslandButtonStyle())
+    }
+}
+
+struct CodexGlyph: View {
+    var waiting: Bool
+    var size: CGFloat = 14
+
+    var body: some View {
+        Image(systemName: waiting ? "exclamationmark.circle.fill" : "terminal.fill")
+            .font(.system(size: size, weight: .semibold))
+            .foregroundStyle(waiting ? Palette.orange : Color.mint)
+    }
+}
+
+struct CodexPanel: View {
+    static let height: CGFloat = 34
+    let status: CodexStatus?
+
+    var body: some View {
+        let waiting = status?.needsPermission == true
+        HStack(spacing: 8) {
+            CodexGlyph(waiting: waiting)
+            Text("Codex").foregroundStyle(.white)
+            if let status, status.count > 1 {
+                Text("×\(status.count)").monospacedDigit().foregroundStyle(Palette.secondary)
+            }
+            Spacer()
+            Text(status == nil ? L("Finished") : waiting ? L("Review request") : L("Working"))
+                .foregroundStyle(waiting ? Palette.orange : Color.mint)
+        }
+        .font(.system(size: 12, weight: .medium))
+        .lineLimit(1)
+        .frame(height: Self.height)
     }
 }
