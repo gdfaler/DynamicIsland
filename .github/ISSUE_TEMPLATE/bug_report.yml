@@ -1,41 +1,53 @@
 name: Bug report
-description: Something doesn't work or looks wrong
+description: Report a problem with the island, a player or an integration.
 labels: [bug]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        English and Russian are welcome. This form is public. Remove private details from screenshots and logs.
+        For a possible vulnerability, [follow the private reporting instructions](https://github.com/gdfaler/DynamicIsland/blob/main/SECURITY.md#reporting-a-vulnerability).
   - type: textarea
-    id: what
+    id: behavior
     attributes:
       label: What happened?
-      description: What did you expect, and what did you see instead? Screenshots help.
+      description: Describe what you saw and what you expected. A cropped screenshot can help with layout problems.
+      placeholder: After I moved the video forward, the island kept counting while the player was buffering.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce it?
+      description: Include the player, browser or device involved. If it only happened once, tell us what you were doing.
+      placeholder: |
+        1. Start a video in Safari.
+        2. Expand the island and drag the playhead forward.
+        3. Compare the time in the island with the time in the player.
     validations:
       required: true
   - type: input
     id: version
     attributes:
       label: DynamicIsland version
-      placeholder: "1.1"
+      description: Include the build number or commit if you built the app yourself.
+      placeholder: "1.5.0"
     validations:
       required: true
   - type: input
     id: system
     attributes:
-      label: macOS version and Mac model
-      placeholder: "macOS 14.5, MacBook Air M2"
+      label: Mac model and macOS version
+      placeholder: "MacBook Air M2, macOS 15.5"
     validations:
       required: true
   - type: dropdown
     id: displays
     attributes:
-      label: Displays
+      label: Which display was affected?
       options:
-        - One display with a notch
-        - One display without a notch
-        - Several displays, one with a notch
-        - Several displays, none with a notch
-    validations:
-      required: true
-  - type: textarea
-    id: steps
-    attributes:
-      label: Steps to reproduce
-      description: Include the player or browser if it's about music.
+        - Built-in display with a notch
+        - Built-in display without a notch
+        - External display
+        - Multiple displays
+        - Unrelated to a display or unsure

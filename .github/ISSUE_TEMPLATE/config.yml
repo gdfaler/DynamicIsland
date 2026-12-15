@@ -1,1 +1,11 @@
 blank_issues_enabled: false
+contact_links:
+  - name: Setup and troubleshooting
+    url: https://github.com/gdfaler/DynamicIsland/blob/main/docs/guide.md
+    about: Check player support, permissions, display settings and Codex setup.
+  - name: Ask the community
+    url: https://github.com/gdfaler/DynamicIsland/discussions
+    about: Ask a question or share how you use the island.
+  - name: Report a security vulnerability privately
+    url: https://github.com/gdfaler/DynamicIsland/blob/main/SECURITY.md#reporting-a-vulnerability
+    about: Read how to contact the maintainer before sharing sensitive details.
