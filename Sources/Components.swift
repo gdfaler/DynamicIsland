@@ -37,7 +37,7 @@ struct ArtworkView: View {
 /// like color through stained glass). When audio capture is working (`meter.isReactive`), the heights follow
 /// the real spectrum of the music; otherwise a smooth fallback animation keeps them from standing still.
 struct EqualizerBars: NSViewRepresentable {
-    var meter: AudioMeter
+    @ObservedObject var meter: AudioMeter
     var color: NSColor
     /// The blurred artwork the bars are filled with; without it they take the plain `color`.
     var image: NSImage?
@@ -49,9 +49,14 @@ struct EqualizerBars: NSViewRepresentable {
         return view
     }
 
+    static func dismantleNSView(_ view: EqualizerBarsView, coordinator: ()) {
+        view.isPlaying = false
+    }
+
     func updateNSView(_ view: EqualizerBarsView, context: Context) {
         view.image = image
         view.color = color
+        view.liveSpectrum = meter.isReactive
         view.isPlaying = isPlaying
     }
 }
@@ -63,6 +68,7 @@ final class EqualizerBarsView: NSView {
     weak var meter: AudioMeter?
     var color = NSColor.white { didSet { if color != oldValue { restyle() } } }
     var image: NSImage? { didSet { if image !== oldValue { restyle() } } }
+    var liveSpectrum = false { didSet { if liveSpectrum != oldValue { refresh() } } }
     var isPlaying = false { didSet { if isPlaying != oldValue { refresh() } } }
 
     private let bars = (0..<barCount).map { _ in CALayer() }
@@ -70,7 +76,6 @@ final class EqualizerBarsView: NSView {
     private let fill = CALayer()
     private let mask = CALayer()
     private var heights = [CGFloat](repeating: minScale, count: barCount)
-    private var phase: CGFloat = 0
     private var ticker: Timer?
 
     override init(frame: NSRect) {
@@ -127,19 +132,57 @@ final class EqualizerBarsView: NSView {
         CATransaction.commit()
     }
 
-    /// Starts or stops updates depending on whether music is playing and the window is visible.
+    /// Only real spectrum updates need a timer. The fallback loop is composited by
+    /// Core Animation, without a main-thread callback per bar or per display.
     private func refresh() {
-        let shouldRun = isPlaying && window != nil
-        if shouldRun, ticker == nil {
+        let visible = isPlaying && window != nil
+        meter?.setBarsVisible(visible, for: ObjectIdentifier(self))
+        let reactive = visible && liveSpectrum
+        for (index, bar) in bars.enumerated() {
+            if visible && !liveSpectrum {
+                guard bar.animation(forKey: "fallback") == nil else { continue }
+                let animation = CAKeyframeAnimation(keyPath: "transform.scale.y")
+                let frames = Self.idleMotion[index]
+                animation.values = frames
+                animation.duration = Double(frames.count - 1) * (0.09 + Double(index) * 0.004)
+                animation.timeOffset = Double(index) * 0.37
+                animation.repeatCount = .infinity
+                bar.add(animation, forKey: "fallback")
+            } else {
+                bar.removeAnimation(forKey: "fallback")
+            }
+        }
+        if reactive, ticker == nil {
             let ticker = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.tick() }
             ticker.tolerance = 1.0 / 60
             RunLoop.main.add(ticker, forMode: .common)
             self.ticker = ticker
-        } else if !shouldRun, ticker != nil {
+        } else if !reactive {
             ticker?.invalidate()
             ticker = nil
-            settle(toRest: true)
+            if !visible {
+                heights = [CGFloat](repeating: Self.minScale, count: Self.barCount)
+                apply(animated: true)
+            }
         }
+    }
+
+    // Decorative motion only when the player supplies no spectrum. Build
+    // independent phrases once so the five bars never march across as a wave.
+    private static let idleMotion: [[CGFloat]] = (0..<barCount).map { _ in
+        let start = CGFloat.random(in: 0.22...0.36)
+        var frames = [start]
+        for beat in 0...20 {
+            let peak = CGFloat.random(in: 0.42...0.76)
+            let rest = beat == 20 ? start : CGFloat.random(in: 0.20...0.38)
+            frames.append(peak)
+            let fall = Int.random(in: 2...5)
+            for step in 1...fall {
+                let remaining = 1 - CGFloat(step) / CGFloat(fall)
+                frames.append(rest + (peak - rest) * remaining * remaining)
+            }
+        }
+        return frames
     }
 
     private func tick() {
@@ -152,22 +195,9 @@ final class EqualizerBarsView: NSView {
         apply()
     }
 
-    /// Target heights: from the spectrum (if capture is running) or from a smooth sine wave (the fallback).
     private func targetHeights() -> [CGFloat] {
-        if let meter, meter.isReactive {
-            return meter.read().map { Self.minScale + (1 - Self.minScale) * CGFloat(min(max($0, 0), 1)) }
-        }
-        phase += 0.22
-        return (0..<Self.barCount).map { i in
-            let wave = sin(phase + CGFloat(i) * 1.1) * 0.5 + 0.5
-            let wobble = sin(phase * 0.6 + CGFloat(i) * 2.3) * 0.2
-            return min(max(0.3 + wave * 0.6 + wobble, Self.minScale), 1)
-        }
-    }
-
-    private func settle(toRest: Bool) {
-        if toRest { heights = [CGFloat](repeating: Self.minScale, count: Self.barCount) }
-        apply(animated: true)
+        guard let meter else { return heights }
+        return meter.read().map { Self.minScale + (1 - Self.minScale) * CGFloat(min(max($0, 0), 1)) }
     }
 
     private func apply(animated: Bool = false) {

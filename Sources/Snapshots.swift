@@ -3,6 +3,10 @@ import AppKit
 /// Layout check: with the ISLAND_SNAPSHOT_DIR variable the island shows each of its states in turn on
 /// sample data, saves snapshots of its own window into that folder, and then quits.
 enum Snapshots {
+    static let airPodsSample = IslandAlert.Kind.airPods(
+        name: "AirPods Pro", data: AirPods(symbol: "airpodspro", left: 92, right: 85, chargingCase: 18, main: nil)
+    )
+
     private typealias WindowImageFn = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
 
     /// A snapshot of its own window as the user sees it (no Screen Recording permission is needed for one's own windows).
@@ -28,7 +32,8 @@ enum Snapshots {
             }),
             ("06-low-battery", { model.show(.lowBattery(percent: 10)) }),
             ("07-volume", { model.show(.volume(level: 0.6, muted: false)) }),
-            ("08-device", { model.show(.device(name: "AirPods Pro", symbol: "airpodspro")) }),
+            ("08-device", { model.show(.device(name: "Headphones", symbol: "headphones")) }),
+            ("08-airpods", { model.show(airPodsSample) }),
             ("09-timer-done", { model.show(.timerDone) }),
             ("10-expanded-music", {
                 model.media.present(track)
@@ -81,6 +86,7 @@ enum Snapshots {
                 model.media.setArtwork(sampleArtwork())
             }),
             ("24-codex-permission", {
+                model.codex.showPermissionRequests = true
                 model.codex.receive(CodexEvent(kind: .permission, key: "preview"))
             }),
             ("25-codex-expanded", {

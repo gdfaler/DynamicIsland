@@ -4,7 +4,7 @@ import Foundation
 import Combine
 
 /// Something ongoing the collapsed island can show. The order is the default priority.
-enum Activity: CaseIterable, Equatable {
+enum Activity: String, CaseIterable, Codable {
     case music, timer, download, codex, shelf
 
     /// iPhone-style split: one activity stays in the island, the next one detaches into a bubble beside it.
@@ -26,6 +26,67 @@ final class ActivityChoice: ObservableObject {
 
     func expire(live: Set<Activity>) {
         if let promoted, !live.contains(promoted) { self.promoted = nil }
+    }
+}
+
+/// Distances are measured in screen points from the *unmodified* outline.
+/// Separate curves let the bubble move away first and keep the opposite side fixed.
+struct MenuBarReveal: Equatable {
+    static let reach: CGFloat = 36
+    let left: CGFloat
+    let right: CGFloat
+    let bubble: CGFloat
+
+    init(pointerX: CGFloat? = nil, edge: CGFloat = 0, bubbleSpan: CGFloat = 0) {
+        func progress(_ distance: CGFloat) -> CGFloat {
+            let t = min(1, max(0, 1 - distance / Self.reach))
+            return t * t * (3 - 2 * t)
+        }
+        let x = pointerX ?? .infinity
+        left = x < 0 ? progress(-x - edge) : 0
+        right = x > 0 ? progress(x - edge) : 0
+        bubble = x > 0 && bubbleSpan > 0 ? progress(x - edge - bubbleSpan) : 0
+    }
+}
+
+/// Latch horizontal intent independently of how much of the island is visible.
+/// Coordinates are relative to the top centre of the island, mirrored on the left.
+struct MenuBarApproach {
+    private var onLeft: Bool?
+    private var origin: CGFloat?
+    private var previousX: CGFloat?
+    private var exitX: CGFloat?
+
+    mutating func reset() { self = MenuBarApproach() }
+
+    mutating func update(at point: CGPoint, barHeight: CGFloat, notchEdge: CGFloat,
+                         outerEdge: CGFloat, buttonsDown: Bool) -> Bool {
+        let left = point.x < 0
+        if onLeft != left { reset() }
+        let x = abs(point.x)
+        let near = outerEdge + MenuBarReveal.reach
+        if let limit = exitX {
+            // A small exit margin keeps a menu usable through minor vertical drift
+            // or a change of activity. Visual progress still follows the cursor.
+            if point.y >= 0, point.y <= barHeight + 5, x >= notchEdge - 5,
+               x <= max(limit, near + 5) { return true }
+            reset()
+        }
+        guard !buttonsDown, point.y >= 0, point.y <= barHeight, x >= notchEdge else {
+            reset()
+            return false
+        }
+        onLeft = left
+        let approaching = x < (previousX ?? x)
+        previousX = x
+        if approaching, let start = origin, start > outerEdge, x < near,
+           start - x >= 4 || x <= outerEdge {
+            exitX = near + 5
+            origin = nil
+            return true
+        }
+        origin = x > outerEdge ? max(origin ?? x, x) : nil
+        return false
     }
 }
 

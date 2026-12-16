@@ -12,8 +12,6 @@ struct OutputPicker: NSViewRepresentable {
         button.imagePosition = .imageOnly
         button.image = NSImage(systemSymbolName: "airplayaudio", accessibilityDescription: L("Audio output"))
         button.contentTintColor = .white.withAlphaComponent(0.82)
-        button.setAccessibilityLabel(L("Audio output"))
-        button.toolTip = L("Audio output")
         button.target = button
         button.action = #selector(OutputButton.showOutputs)
         return button
@@ -21,6 +19,8 @@ struct OutputPicker: NSViewRepresentable {
 
     func updateNSView(_ button: OutputButton, context: Context) {
         button.model = model
+        button.setAccessibilityLabel(L("Audio output"))
+        button.toolTip = L("Audio output")
     }
 }
 

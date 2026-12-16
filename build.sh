@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 
 APP="DynamicIsland.app"
 BUNDLE_ID="local.dynamicisland"
-VERSION="1.5.0"
+VERSION="1.6.0"
 
 # If an old instance is running, close it.
 if pkill -x DynamicIsland 2>/dev/null; then sleep 1; fi
@@ -27,13 +27,14 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleName</key><string>DynamicIsland</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
-    <key>CFBundleVersion</key><string>11</string>
+    <key>CFBundleVersion</key><string>36</string>
     <key>CFBundleDevelopmentRegion</key><string>en</string>
     <key>CFBundleLocalizations</key><array><string>en</string><string>ru</string></array>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSAudioCaptureUsageDescription</key><string>If levels are unavailable, DynamicIsland uses the selected app’s audio, including all tabs of the selected browser. It does not save audio or capture your screen.</string>
     <key>NSAppleEventsUsageDescription</key><string>The island shows the artwork and position of the current track and controls playback in Music, Spotify and the browser.</string>
 </dict>
 </plist>
@@ -46,6 +47,7 @@ codesign --force --sign - "$APP/Contents/Resources/libmrbridge.dylib" >/dev/null
 
 # Localizations (Resources/<lang>.lproj/Localizable.strings).
 cp -R Resources/*.lproj "$APP/Contents/Resources/"
+cp Resources/WebSpectrum.js "$APP/Contents/Resources/"
 
 # Icon: drop your own icon.png (1024×1024) next to this script; if there's none, draw the default one.
 if [ ! -f icon.png ]; then
@@ -62,12 +64,12 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 rm -rf "$(dirname "$ICONSET")"
 
 # Sign with a PERSISTENT self-signed certificate instead of ad-hoc. With ad-hoc the signature (and the permissions
-# tied to it: Screen Recording, Automation for Music/Safari) changed on every rebuild, so macOS treated the app as
+# tied to it: System Audio Recording, Automation for Music/Safari) changed on every rebuild, so macOS treated the app as
 # new and the permissions "fell off". The certificate lives in a separate keychain and is created once, so from then
 # on the signature is stable and permissions survive rebuilds.
 # A release build (CI) passes its own identity and keychain, and REQUIRE_SIGNING=1 so it can never fall back to
 # ad-hoc silently: every release must carry the same signing identity, otherwise macOS asks for the permissions
-# (Automation, Screen Recording) again after each update.
+# (Automation, System Audio Recording) again after each update.
 SIGN_ID="${SIGN_ID:-DynamicIsland Local Signer}"
 SIGN_KC="${SIGN_KC:-$HOME/Library/Keychains/dynamicisland-signing.keychain-db}"
 

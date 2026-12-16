@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Dynamic Island · Яндекс Музыка",
+  "description": "Подключает аудиоплеер Яндекс Музыки к визуализатору Dynamic Island. Работает только на music.yandex.ru.",
+  "version": "0.1.0",
+  "minimum_chrome_version": "111",
+  "content_scripts": [{
+    "matches": ["https://music.yandex.ru/*"],
+    "js": ["player.js"],
+    "world": "MAIN",
+    "run_at": "document_start"
+  }]
+}

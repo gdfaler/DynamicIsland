@@ -12,7 +12,6 @@
 
 import AppKit
 import Combine
-import ServiceManagement
 
 @main
 enum DynamicIslandApp {
@@ -28,7 +27,7 @@ enum DynamicIslandApp {
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let settings = Settings.shared
-    private let media = NowPlaying()
+    private let media = NowPlaying(preferences: .standard)
     private let power = PowerMonitor()
     private let audio = AudioMonitor()
     private let timer = CountdownTimer()
@@ -45,28 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var controller: IslandController?
     private var statusItem: NSStatusItem?
     private var settingsWatch: AnyCancellable?
-    private var visualizerWatch: AnyCancellable?
-
-    private let toggles: [(title: String, key: ReferenceWritableKeyPath<Settings, Bool>)] = [
-        (L("Music (Music, Spotify)"), \.music),
-        (L("Music from browser (Safari, Chrome, Brave, Edge, Arc)"), \.web),
-        (L("Now Playing from any app (experimental)"), \.anyApp),
-        (L("Sound visualizer (screen recording)"), \.reactiveViz),
-        (L("Charging & low battery"), \.power),
-        (L("Volume"), \.volume),
-        (L("Audio devices"), \.devices),
-        (L("Codex activity"), \.codex),
-        (L("File shelf"), \.fileShelf),
-        (L("Download progress"), \.downloads),
-        (L("Expand on hover"), \.expandOnHover),
-        (L("Trackpad haptics"), \.haptics),
-        (L("Show in fullscreen"), \.showInFullscreen),
-        (L("Island on displays without a notch"), \.virtualIsland),
-        (L("Check for updates automatically"), \.updateCheck),
-        (L("Menu bar icon"), \.menuBarIcon),
-    ]
-    /// How many leading toggles concern the island's content; the rest concern its behavior.
-    private static let contentToggles = 10
+    private var visualizerWatch: VisualizerRouter?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         menu.delegate = self
@@ -93,23 +71,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self, self.settings.power else { return }
             self.controller?.show(kind)
         }
-        audio.onAlert = { [weak self] kind in
-            guard let self else { return }
-            if case .device = kind {
-                if self.settings.devices { self.controller?.show(kind) }
-            } else if self.settings.volume {
-                self.controller?.show(kind)
-            }
+        audio.onOutputChange = { [weak self] in self?.meter.outputChanged() }
+        audio.onVolume = { [weak self] kind in
+            guard let self, self.settings.volume else { return }
+            self.controller?.show(kind)
         }
-        // One capture per app, independent of display count and scrubber refreshes.
-        visualizerWatch = settings.$reactiveViz
-            .removeDuplicates()
-            .handleEvents(receiveOutput: { [weak self] enabled in
-                if enabled { self?.meter.resetRetry() }
-            })
-            .combineLatest(media.$track.map { $0?.isPlaying == true }.removeDuplicates()) { $0 && $1 }
-            .removeDuplicates()
-            .sink { [weak self] active in self?.meter.setActive(active) }
+        audio.devices.enabled = settings.devices
+        audio.devices.currentAlert = { [weak controller] in controller?.primary?.model.alert?.kind }
+        audio.devices.onAlert = { [weak self] kind in
+            guard let self, self.settings.devices else { return }
+            self.controller?.show(kind)
+        }
+        visualizerWatch = VisualizerRouter(media, meter, settings)
         power.start()
         audio.start()
         updates.onPendingChange = { [weak self] release in
@@ -148,10 +121,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func applySettings() {
         media.configure(localPlayers: settings.music, web: settings.web, anyApp: settings.anyApp)
+        audio.devices.enabled = settings.devices
         downloads.setEnabled(settings.downloads)
         if !settings.fileShelf, !shelf.files.isEmpty { shelf.remove(shelf.files) }
+        codex.showPermissionRequests = settings.codexPermissionAlerts
         codex.setEnabled(settings.codex)
-        controller?.applyFullscreenBehavior()
         controller?.place()
         settings.updateCheck ? updates.start() : updates.stop()
 
@@ -173,40 +147,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        menu.addItem(.sectionHeader(title: L("Show in the island")))
-        for (index, toggle) in toggles.enumerated() {
-            if index == Self.contentToggles { menu.addItem(.separator()) }
-            let item = NSMenuItem(title: toggle.title, action: #selector(toggleSetting(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = index
-            item.state = settings[keyPath: toggle.key] ? .on : .off
-            menu.addItem(item)
-        }
-        menu.addItem(.separator())
         let preferences = NSMenuItem(title: L("Settings…"), action: #selector(openSettings), keyEquivalent: ",")
         preferences.target = self
         menu.addItem(preferences)
-        menu.addItem(.separator())
-        menu.addItem(displaysItem())
-        menu.addItem(virtualStyleItem())
-        menu.addItem(virtualSizeItem())
+        let update: NSMenuItem
         if let release = updates.available {
-            let item = NSMenuItem(title: String(format: L("Update available: v%@ — install…"), release.version),
-                                  action: #selector(installUpdate), keyEquivalent: "")
-            item.target = self
-            menu.insertItem(item, at: 0)
-            let notes = NSMenuItem(title: L("Release notes…"), action: #selector(openUpdate), keyEquivalent: "")
-            notes.target = self
-            menu.insertItem(notes, at: 1)
-            menu.insertItem(.separator(), at: 2)
+            update = NSMenuItem(title: String(format: L("Update available: v%@ — install…"), release.version),
+                                action: #selector(installUpdate), keyEquivalent: "")
+        } else {
+            update = NSMenuItem(title: L("Check for updates…"), action: #selector(checkForUpdates), keyEquivalent: "")
         }
-        let check = NSMenuItem(title: L("Check for updates…"), action: #selector(checkForUpdates), keyEquivalent: "")
-        check.target = self
-        menu.addItem(check)
-        let login = NSMenuItem(title: L("Launch at login"), action: #selector(toggleLoginItem), keyEquivalent: "")
-        login.target = self
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        menu.addItem(login)
+        update.target = self
+        menu.addItem(update)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: L("Quit DynamicIsland"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
@@ -231,10 +183,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func openSettings() {
-        settingsWindow.show(settings: settings) { [weak self] in self?.checkForUpdates() }
+        settingsWindow.show(settings: settings, checkForUpdates: { [weak self] in self?.checkForUpdates() },
+                            replayAirPods: { [weak self] in
+            #if ISLAND_PREVIEW
+            self?.controller?.previewAirPods()
+            #endif
+        })
     }
-
-    @objc private func openUpdate() { updates.openReleasePage() }
 
     /// Asks, then downloads and installs the new version over this one and restarts.
     @objc private func installUpdate() {
@@ -295,101 +250,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.informativeText = detail
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
-    }
-
-    // MARK: Displays
-
-    private func displaysItem() -> NSMenuItem {
-        let item = NSMenuItem(title: L("Show on"), action: nil, keyEquivalent: "")
-        let sub = NSMenu()
-        let modes: [(DisplayMode, String)] = [(.auto, L("Automatic (notch display)")),
-                                              (.follow, L("Follow the cursor")), (.all, L("All displays"))]
-        for (mode, title) in modes {
-            let entry = NSMenuItem(title: title, action: #selector(chooseDisplayMode(_:)), keyEquivalent: "")
-            entry.target = self
-            entry.representedObject = mode.rawValue
-            entry.state = settings.displayMode == mode ? .on : .off
-            sub.addItem(entry)
-        }
-        sub.addItem(.separator())
-        sub.addItem(.sectionHeader(title: L("Only on")))
-        for screen in NSScreen.screens {
-            let entry = NSMenuItem(title: screen.localizedName, action: #selector(pinDisplay(_:)), keyEquivalent: "")
-            entry.target = self
-            entry.representedObject = screen.uuid
-            entry.state = settings.displayMode == .pinned && settings.pinnedDisplay == screen.uuid ? .on : .off
-            sub.addItem(entry)
-        }
-        item.submenu = sub
-        return item
-    }
-
-    private func virtualStyleItem() -> NSMenuItem {
-        let item = NSMenuItem(title: L("Without a notch"), action: nil, keyEquivalent: "")
-        let sub = NSMenu()
-        let styles: [(VirtualStyle, String)] = [(.hidden, L("Hidden until needed")), (.pill, L("Always visible")),
-                                                (.clickPill, L("Always visible, expand on click"))]
-        for (style, title) in styles {
-            let entry = NSMenuItem(title: title, action: #selector(chooseVirtualStyle(_:)), keyEquivalent: "")
-            entry.target = self
-            entry.representedObject = style.rawValue
-            entry.state = settings.virtualStyle == style ? .on : .off
-            sub.addItem(entry)
-        }
-        item.submenu = sub
-        return item
-    }
-
-    private func virtualSizeItem() -> NSMenuItem {
-        let item = NSMenuItem(title: L("Size without a notch"), action: nil, keyEquivalent: "")
-        let sub = NSMenu()
-        for (scale, title) in [(0.0, L("Automatic")), (1.0, "100 %"), (1.25, "125 %"), (1.5, "150 %"), (1.75, "175 %"), (2.0, "200 %")] {
-            let entry = NSMenuItem(title: title, action: #selector(chooseVirtualScale(_:)), keyEquivalent: "")
-            entry.target = self
-            entry.representedObject = scale
-            entry.state = settings.virtualScale == scale ? .on : .off
-            sub.addItem(entry)
-        }
-        item.submenu = sub
-        return item
-    }
-
-    @objc private func chooseVirtualScale(_ sender: NSMenuItem) {
-        if let scale = sender.representedObject as? Double { settings.virtualScale = scale }
-    }
-
-    @objc private func chooseDisplayMode(_ sender: NSMenuItem) {
-        if let raw = sender.representedObject as? String, let mode = DisplayMode(rawValue: raw) { settings.displayMode = mode }
-    }
-
-    @objc private func pinDisplay(_ sender: NSMenuItem) {
-        guard let uuid = sender.representedObject as? String else { return }
-        settings.pinnedDisplay = uuid
-        settings.displayMode = .pinned
-    }
-
-    @objc private func chooseVirtualStyle(_ sender: NSMenuItem) {
-        if let raw = sender.representedObject as? String, let style = VirtualStyle(rawValue: raw) { settings.virtualStyle = style }
-    }
-
-    @objc private func toggleSetting(_ sender: NSMenuItem) {
-        settings[keyPath: toggles[sender.tag].key].toggle()
-    }
-
-    @objc private func toggleLoginItem() {
-        let service = SMAppService.mainApp
-        do {
-            if service.status == .enabled {
-                try service.unregister()
-            } else {
-                try service.register()
-            }
-        } catch {
-            let alert = NSAlert()
-            alert.messageText = L("Couldn't change launch-at-login")
-            alert.informativeText = error.localizedDescription
-            NSApp.activate(ignoringOtherApps: true)
-            alert.runModal()
-        }
     }
 }

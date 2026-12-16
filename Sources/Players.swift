@@ -158,7 +158,7 @@ final class ScriptablePlayer: MediaSource {
     let canSkip = true
     private(set) var track: Track?
     /// A change is published like a track change: the island shows the explanation right away.
-    private(set) var hint: String? { didSet { if hint != oldValue { onChange?() } } }
+    private(set) var hint: PlaybackHint? { didSet { if hint != oldValue { onChange?() } } }
     var onChange: (() -> Void)?
 
     private let kind: Kind
@@ -168,6 +168,9 @@ final class ScriptablePlayer: MediaSource {
     private var teardown: [() -> Void] = []
     private var revision = 0
     private var pendingControl = false
+
+    private var stateTimer: Timer?
+    private var currentRead: UUID?
 
     /// `runner` and `isRunning` are replaced only in tests.
     init(_ kind: Kind, runner: ScriptRunning = AppleScriptRunner(), isRunning: (() -> Bool)? = nil) {
@@ -214,10 +217,31 @@ final class ScriptablePlayer: MediaSource {
         runningOverride?() ?? !NSRunningApplication.runningApplications(withBundleIdentifier: kind.bundleID).isEmpty
     }
 
+    deinit { stateTimer?.invalidate() }
+
     private func update(_ new: Track?) {
+        // A quit or stop must also retire a state read queued before it.
+        if new == nil { currentRead = nil }
         guard new != track else { return }
         track = new
+        if new?.isPlaying != true {
+            stateTimer?.invalidate()
+            stateTimer = nil
+        } else if stateTimer == nil {
+            // Spotify may miss a pause notification. Only check while the
+            // player claims to be playing. An unchanged poll reads one field.
+            let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in self?.verifyPlayback() }
+            timer.tolerance = 0.2
+            RunLoop.main.add(timer, forMode: .common)
+            stateTimer = timer
+        }
         onChange?()
+    }
+
+    func verifyPlayback() {
+        guard enabled, track?.isPlaying == true, !pendingControl, currentRead == nil else { return }
+        guard isRunning else { return update(nil) }
+        sync(verifyPlaying: true)
     }
 
     private func notified(_ info: [AnyHashable: Any]) {
@@ -247,16 +271,22 @@ final class ScriptablePlayer: MediaSource {
         return quick
     }
 
-    private func sync(afterControl: Bool = false) {
+    private func sync(afterControl: Bool = false, verifyPlaying: Bool = false) {
         guard enabled, isRunning else { return }
         let request = revision
-        runner.run(stateScript) { [weak self] result, code in
-            guard let self, self.enabled, self.revision == request else { return }
-            if code == -1743 { self.hint = Self.automationHint(self.kind.displayName) }
+        let read = UUID()
+        currentRead = read
+        runner.run(stateScript(verifyPlaying: verifyPlaying)) { [weak self] result, code in
+            guard let self, self.enabled, self.currentRead == read else { return }
+            self.currentRead = nil
+            guard self.revision == request else { return }
+            if code == -1743 { self.hint = .automation(self.kind.displayName) }
             guard let result else {
+                if verifyPlaying || code == -1743 { self.update(nil) }
                 if afterControl { self.onChange?() }
                 return
             }
+            if verifyPlaying, result.numberOfItems == 1, result.atIndex(1)?.booleanValue == true { return }
             guard result.numberOfItems >= 6 else { return self.update(nil) }
             self.hint = nil
             var new = Track(title: result.atIndex(1)?.stringValue ?? "",
@@ -317,17 +347,20 @@ final class ScriptablePlayer: MediaSource {
             self.pendingControl = false
             // An earlier control in the same burst may have succeeded. Read back
             // the real state even on error before falling back to cached data.
-            if code == -1743 { self.hint = Self.automationHint(self.kind.displayName) }
+            if code == -1743 { self.hint = .automation(self.kind.displayName) }
             self.sync(afterControl: true)
         }
     }
 
-    private var stateScript: String {
-        let fields = "name of t, artist of t, album of t, duration of t, player position, (player state is playing), (id of t as text)"
+    private func stateScript(verifyPlaying: Bool) -> String {
+        let fields = "name of t, artist of t, album of t, duration of t, player position, (currentState is playing), (id of t as text)"
             + (kind.artworkIsURL ? ", artwork url of t" : "")
-        return """
+        let script = """
+            if application id "\(kind.bundleID)" is not running then return {}
             tell application id "\(kind.bundleID)"
-                if player state is stopped then return {}
+                set currentState to player state
+                \(verifyPlaying ? "if currentState is playing then return {true}" : "")
+                if currentState is stopped then return {}
                 try
                     set t to current track
                     return {\(fields)}
@@ -335,6 +368,7 @@ final class ScriptablePlayer: MediaSource {
                 return {}
             end tell
             """
+        return verifyPlaying ? "with timeout of 2 seconds\n" + script + "\nend timeout" : script
     }
 
     private var artworkScript: String {
@@ -418,7 +452,7 @@ final class BrowserSource: MediaSource {
     let canSkip = true
     private(set) var track: Track?
     /// A change is published like a track change: the island shows the explanation right away.
-    private(set) var hint: String? { didSet { if hint != oldValue { onChange?() } } }
+    private(set) var hint: PlaybackHint? { didSet { if hint != oldValue { onChange?() } } }
     var onChange: (() -> Void)?
 
     // Polling adapts to the situation: very often while playing, often while paused (in case it resumes),
@@ -438,12 +472,14 @@ final class BrowserSource: MediaSource {
     private var refresh: DispatchWorkItem?
     private var skippedTrack: String?
     // A hint from AppleScript's own enumeration, never from page-provided text.
-    private var location: (window: Int, tab: Int)?
+    private(set) var location: (window: Int, tab: Int)?
     private var timer: Timer?
     private var enabled = false
     private var pace: Pace = .idle
     /// Once we've confirmed that do JavaScript works, we no longer run the probe on every empty poll.
     private var jsConfirmed = false
+    private var lastDiscovery = Date.distantPast
+    private var lastAnalysisSetting: Bool?
     private var idlePolls = 0
     private var launchObserver: NSObjectProtocol?
 
@@ -514,7 +550,16 @@ final class BrowserSource: MediaSource {
         polling = true
         // During a stall, check only the selected tab. A moved tab or a
         // different media element needs rediscovery via the normal scan.
-        let probe = verifySeek || (track?.isBuffering == true && !needsPublish) ? location : nil
+        // A playing element already wins selection. Look for new players
+        // periodically and immediately if this one moves, stops or is replaced.
+        let stable = WebSpectrum.enabled == true && WebSpectrum.supports(browser)
+            && track?.isAdvancing == true && !needsPublish && !verifySeek
+            && lastAnalysisSetting == WebSpectrum.enabled && Date().timeIntervalSince(lastDiscovery) < 7
+        let probe = verifySeek || stable || (track?.isBuffering == true && !needsPublish) ? location : nil
+        if probe == nil {
+            lastAnalysisSetting = WebSpectrum.enabled
+            lastDiscovery = Date()
+        }
         let script = probe.map { tabScript(window: $0.window, tab: $0.tab) } ?? queryScript
         runner.run(script) { [weak self] result, _ in
             guard let self, self.enabled, self.revision == request else { return }
@@ -522,7 +567,7 @@ final class BrowserSource: MediaSource {
             let best: Track?
             if probe != nil {
                 guard let json = result?.stringValue, let tab = Self.parse(json),
-                      tab.elementKey == self.track?.elementKey else {
+                      tab.elementKey == self.track?.elementKey, !stable || tab.isPlaying else {
                     self.location = nil
                     return self.poll()
                 }
@@ -647,11 +692,11 @@ final class BrowserSource: MediaSource {
         runner.run(probeScript) { [weak self] _, code in
             guard let self, self.enabled, self.revision == request, self.track == nil else { return }
             if code == -1743 {
-                self.hint = ScriptablePlayer.automationHint(browser.name)
+                self.hint = .automation(browser.name)
                 self.setPace(.blocked)      // access blocked — poll rarely
             } else if code != nil {
                 // The browser works, Automation is allowed, but do JavaScript is disabled.
-                self.hint = self.browser.javaScriptHint
+                self.hint = .javaScript(self.browser)
                 self.setPace(.blocked)
             } else {
                 self.jsConfirmed = true     // JavaScript works, there's just nothing playing
@@ -715,7 +760,7 @@ final class BrowserSource: MediaSource {
     /// Picks the page's main media element among the active ones (playing or already started): first one that is
     /// audibly playing, then a started and paused one, then a muted playing one (previews, background loops), then
     /// a finished one; the longest wins within a group, so a short ad or stray clip doesn't pose as the track.
-    private static let pickBest = "var L=document.querySelectorAll('video,audio'),v=null,bs=-1,br=-1;"
+    private static let pickBest = "var L=Array.from(document.querySelectorAll('video,audio')),extra=globalThis.__dynamicIslandWeb29?.media?.();if(extra&&!L.includes(extra))L.push(extra);var v=null,bs=-1,br=-1;"
         + "for(var i=0;i<L.length;i++){var m=L[i],on=!m.paused&&!m.ended;"
         + "if(!(on||m.currentTime>0||m.__islandStart))continue;"
         + "var r=on?(m.muted||m.volume===0?1:3):(m.ended?0:2);"
@@ -737,7 +782,7 @@ final class BrowserSource: MediaSource {
 
     /// Runs `action` on the tagged element `v`; returns '' in every tab that doesn't hold it.
     static func controlJS(_ action: String, key: String) -> String {
-        "(function(){var L=document.querySelectorAll('video,audio'),v=null;"
+        "(function(){var L=Array.from(document.querySelectorAll('video,audio')),extra=globalThis.__dynamicIslandWeb29?.media?.();if(extra&&!L.includes(extra))L.push(extra);var v=null;"
             + "for(var i=0;i<L.length;i++){if(L[i].__island==='\(key)'){v=L[i];break;}}"
             + "if(!v)return '';\(action)return '1';})()"
     }
@@ -782,7 +827,7 @@ final class BrowserSource: MediaSource {
                 repeat with tb in tabs of w
                     set ti to ti + 1
                     try
-                        set r to (\(browser.run(Self.readJS)))
+                        \(WebSpectrum.discovery(browser, read: Self.readJS))
                         if r is not "" and r is not missing value then set end of out to {wi, ti, r as text}
                     end try
                 end repeat

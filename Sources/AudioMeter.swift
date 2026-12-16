@@ -1,29 +1,39 @@
-// Reactive sound level for the visualizer. Captures system audio via ScreenCaptureKit
-// (needs the "Screen Recording" permission), computes the spectrum with vDSP, and exposes 5 bands in 0…1.
-// If the permission is missing or capture fails, it stays inactive and the visualizer draws a fallback animation.
-// It only runs while something is playing and the island is on screen; otherwise capture is turned off (saves battery).
-
-import AVFoundation
+// Five spectrum bands from the selected player. The visualizer uses its built-in
+// animation until a tap delivers sound. No screen capture or microphone input.
 import Accelerate
-import ScreenCaptureKit
+import Combine
+import CoreAudio
+import Foundation
 
-/// When screen capture may be tried again after it failed or stopped.
 struct CaptureRetry {
-    /// The user said no (permission declined, or "Stop Sharing"): stay off until asked again.
+    /// Stay off after a refusal until the user explicitly re-enables the visualizer.
     private(set) var blocked = false
+    private var processes: [AudioObjectID] = []
+    private var unsupportedFormat = false
     private var failures = 0
     private var notBefore = Date.distantPast
     private var startedAt: Date?
+
+    // A new helper can have a different format. Do not carry its predecessor's
+    // backoff forward, but never retry a potential permission denial on a switch.
+    mutating func select(_ ids: [AudioObjectID]) {
+        guard ids != processes, !blocked || unsupportedFormat else { return }
+        reset()
+        processes = ids
+    }
 
     func allows(at now: Date = Date()) -> Bool { !blocked && now >= notBefore }
 
     mutating func started(at now: Date = Date()) { startedAt = now }
 
-    /// Returns the delay before the next attempt, or nil if there should be none.
-    mutating func failed(_ error: Error, at now: Date = Date()) -> TimeInterval? {
-        let error = error as NSError
-        // SCStreamError: userDeclined (−3801), userStopped (−3817).
-        if error.domain == SCStreamErrorDomain && (error.code == -3801 || error.code == -3817) {
+    mutating func failed(_ status: OSStatus, at now: Date = Date()) -> TimeInterval? {
+        // Only a known transient HAL failure warrants automatic retries.
+        switch status {
+        case kAudioHardwareNotRunningError, kAudioHardwareNotReadyError,
+             kAudioHardwareBadDeviceError, kAudioHardwareBadObjectError, kAudioHardwareBadStreamError:
+            break
+        default:
+            unsupportedFormat = status == kAudioDeviceUnsupportedFormatError
             blocked = true
             return nil
         }
@@ -39,243 +49,296 @@ struct CaptureRetry {
     mutating func reset() { self = CaptureRetry() }
 }
 
-final class AudioMeter: NSObject, ObservableObject, SCStreamOutput, SCStreamDelegate {
+final class AudioMeter: ObservableObject {
+    static var supported: Bool {
+        if #available(macOS 14.2, *) { return true }
+        return false
+    }
+
     static let bandCount = 5
     /// Band edges, Hz (bass → treble). Musical energy is mostly below ~10 kHz.
     private static let edges: [Float] = [40, 160, 500, 1500, 5000, 12000]
-    private static let fftSize = 1024
+    private static let fftSize = TapSamples.count
 
     /// Whether capture is actually running with data — then the visualizer dances to the sound.
     @Published private(set) var isReactive = false
 
     private let lock = NSLock()
     private var levels = [Float](repeating: 0, count: bandCount)
-    /// Slowly converging ceiling and floor per band: the level is stretched across this span, so the bars
-    /// jump with the music's dynamics (beat ↔ pause) instead of sticking at the maximum.
-    private var ceil = [Float](repeating: 0, count: bandCount)
-    private var floor = [Float](repeating: 1, count: bandCount)
+    // The browser can send a short look-ahead. Consume it on the existing
+    // 30 Hz animation clock instead of scheduling a second timer per frame.
+    private var pending: [[UInt8]] = []
+    private var pendingIndex = 0
+    private var batchStart: TimeInterval = 0
+    private var previousSample: TimeInterval?
+    private var responses = Array(repeating: BandResponse(), count: bandCount)
 
-    private let queue = DispatchQueue(label: "island.audio")
-    // The sample queue owns its buffer and receives only the current stream's frames.
-    private weak var sampleStream: SCStream?
-    private var receivedFrames = false
-
-    private func processSamples(from stream: SCStream?) {
-        queue.async { [weak self] in
-            self?.sampleStream = stream
-            self?.pending.removeAll(keepingCapacity: true)
-            self?.receivedFrames = false
-        }
-    }
-    private var stream: SCStream?
-    private var running = false
-    private var starting = false
-    private var wantActive = false
-    /// Touched on the main thread only.
-    private var retry = CaptureRetry()
-
+    private let queue = DispatchQueue(label: "island.audio", qos: .userInitiated)
+    private let makeInput: ([AudioObjectID]) -> AudioTapInput?
     private let fft = vDSP_create_fftsetup(vDSP_Length(log2(Float(AudioMeter.fftSize))), FFTRadix(kFFTRadix2))
-    private var hann: [Float]
-    private var pending: [Float] = []
-    private let sampleRate: Float = 48000
+    private var hann = [Float](repeating: 0, count: fftSize)
+    private var frame = [Float](repeating: 0, count: fftSize)
 
-    override init() {
-        hann = [Float](repeating: 0, count: Self.fftSize)
+    // Only the main thread changes demand or publishes reactive state.
+    private var visibleBars: Set<ObjectIdentifier> = []
+    private var visibilityChange: DispatchWorkItem?
+    @Published private(set) var hasVisibleBars = false
+
+    /// Ignore brief gaps while switching layouts or scrubbing. A deliberate pause
+    /// still shuts down immediately through the separate playback condition.
+    func setBarsVisible(_ visible: Bool, for id: ObjectIdentifier) {
+        let wasEmpty = visibleBars.isEmpty
+        if visible { visibleBars.insert(id) } else { visibleBars.remove(id) }
+        guard wasEmpty != visibleBars.isEmpty else { return }
+        visibilityChange?.cancel()
+        let change = DispatchWorkItem { [weak self] in
+            guard let self, self.hasVisibleBars != visible, visible == !self.visibleBars.isEmpty else { return }
+            self.hasVisibleBars = visible
+        }
+        visibilityChange = change
+        DispatchQueue.main.asyncAfter(deadline: .now() + (visible ? 0 : 0.55), execute: change)
+    }
+
+    private var processes: [AudioObjectID] = []
+    private var generation: UInt64 = 0
+    private var change: DispatchWorkItem?
+
+    // One serial queue owns the tap, timer, analysis and retry state. In
+    // particular, stopping a tap never waits on its own real-time callback.
+    private var input: AudioTapInput?
+    private var ticker: DispatchSourceTimer?
+    private var retry = CaptureRetry()
+    private var retryItem: DispatchWorkItem?
+    private var hasSound = false
+
+    init(makeInput: @escaping ([AudioObjectID]) -> AudioTapInput? = { processes in
+        if #available(macOS 14.2, *) { return SystemAudioTap(processes: processes) }
+        return nil
+    }) {
+        self.makeInput = makeInput
         vDSP_hann_window(&hann, vDSP_Length(Self.fftSize), Int32(vDSP_HANN_NORM))
-        super.init()
+    }
+
+    deinit {
+        ticker?.cancel()
+        retryItem?.cancel()
+        input?.stop()
+        if let fft { vDSP_destroy_fftsetup(fft) }
     }
 
     /// The current band levels (a copy, callable from any thread).
-    func read() -> [Float] {
+    func read(at time: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [Float] {
         lock.lock(); defer { lock.unlock() }
+        if !pending.isEmpty {
+            if time - batchStart > 0.55 { resetLevels() }
+            while pendingIndex < pending.count {
+                let stamp = batchStart + Double(pendingIndex) / 30
+                guard stamp <= time else { break }
+                consume(pending[pendingIndex].map { Float($0) / 255 }, at: stamp)
+                pendingIndex += 1
+            }
+        }
         return levels
     }
 
-    func setActive(_ on: Bool) {
-        guard on != wantActive else { return }
-        wantActive = on
-        if on { startCapture() } else { stopCapture() }
+    static func processIDs(_ player: String) -> AnyPublisher<[AudioObjectID], Never> {
+        if #available(macOS 14.2, *) { return PlayerAudioProcesses.watch(player) }
+        return Just([]).eraseToAnyPublisher()
     }
 
-    /// The user asked for the visualizer again: forget an earlier refusal.
-    func resetRetry() { retry.reset() }
+    func setProcesses(_ ids: [AudioObjectID]) {
+        guard processes != ids else { return }
+        processes = ids
+        reconfigure()
+    }
 
-    // MARK: - Capture
+    func outputChanged() {
+        if !processes.isEmpty { reconfigure() }
+    }
 
-    private enum CaptureError: Error { case noDisplay }
+    func resetRetry() {
+        queue.async { [weak self] in self?.retry.reset() }
+    }
 
-    private func startCapture() {
-        guard !running, !starting, retry.allows() else { return }
-        starting = true
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-                guard self.wantActive else {
-                    self.starting = false
-                    return
-                }
-                guard let display = content.displays.first else {
-                    self.starting = false
-                    self.failed(CaptureError.noDisplay)
-                    return
-                }
-                let config = SCStreamConfiguration()
-                config.capturesAudio = true
-                config.excludesCurrentProcessAudio = true
-                config.sampleRate = 48000
-                config.channelCount = 2
-                config.width = 2
-                config.height = 2
-                let stream = SCStream(filter: SCContentFilter(display: display, excludingWindows: []),
-                                      configuration: config, delegate: self)
-                try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: self.queue)
-                try await stream.startCapture()
-                self.stream = stream
-                self.processSamples(from: stream)
-                self.running = true
-                self.starting = false
-                self.retry.started()
-                if !self.wantActive { self.stopCapture() }    // turned off while capture was coming up
-            } catch {
-                // Most often the "Screen Recording" permission isn't granted. Fall back to the animation silently.
-                self.starting = false
-                self.running = false
-                self.isReactive = false
-                self.failed(error)
-            }
+    private func reconfigure() {
+        let token = lock.withLock {
+            generation &+= 1
+            // Retire the old signal now. HAL teardown can finish after a
+            // browser has already published its first direct frame.
+            resetLevels()
+            return generation
         }
+        let ids = processes
+        if isReactive { isReactive = false }
+        change?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.stopCapture()
+            if !ids.isEmpty { self.startCapture(token, ids) }
+        }
+        change = item
+        queue.async(execute: item)
+    }
+
+    private func isCurrent(_ token: UInt64) -> Bool {
+        lock.withLock { generation == token }
+    }
+
+    private func startCapture(_ token: UInt64, _ ids: [AudioObjectID]) {
+        guard isCurrent(token) else { return }
+        retry.select(ids)
+        if retry.blocked { return }
+        if !retry.allows() {
+            scheduleRetry(token, ids, after: 1)
+            return
+        }
+        guard let source = makeInput(ids), isCurrent(token) else { return }
+        let samples = TapSamples()
+        do {
+            let rate = try source.start(into: samples) { self.isCurrent(token) }
+            guard isCurrent(token) else { source.stop(); return }
+            input = source
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now(), repeating: .milliseconds(33), leeway: .milliseconds(3))
+            var lastFrame = DispatchTime.now()
+            timer.setEventHandler { [weak self, weak source] in
+                guard let self, let source, self.input === source, self.isCurrent(token) else { return }
+                if samples.copyWindow(into: &self.frame) {
+                    lastFrame = .now()
+                    self.analyze(sampleRate: rate, token: token)
+                } else if self.hasSound && DispatchTime.now() > lastFrame + .milliseconds(500) {
+                    // A disconnected stream must not leave the last spectrum frozen.
+                    self.hasSound = false
+                    self.publish(false, token: token)
+                }
+            }
+            ticker = timer
+            timer.resume()
+        } catch {
+            source.stop()
+            let status = (error as? TapFailure)?.status ?? kAudioHardwareUnspecifiedError
+            // Permission applies across players even if a handoff happened
+            // while the system was asking. Transient failures are per input.
+            guard isCurrent(token) || status == kAudioDevicePermissionsError else { return }
+            if let delay = retry.failed(status) { scheduleRetry(token, ids, after: delay + 0.05) }
+        }
+    }
+
+    private func scheduleRetry(_ token: UInt64, _ ids: [AudioObjectID], after delay: TimeInterval) {
+        let item = DispatchWorkItem { [weak self] in self?.startCapture(token, ids) }
+        retryItem = item
+        queue.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
     private func stopCapture() {
-        running = false
-        processSamples(from: nil)
-        let dying = stream
-        stream = nil
-        if let dying { Task { try? await dying.stopCapture() } }
-        lock.lock()
-        levels = [Float](repeating: 0, count: Self.bandCount)
-        ceil = [Float](repeating: 0, count: Self.bandCount)
-        floor = [Float](repeating: 1, count: Self.bandCount)
-        lock.unlock()
-        if isReactive { isReactive = false }
+        retryItem?.cancel()
+        retryItem = nil
+        ticker?.cancel()
+        ticker = nil
+        input?.stop()
+        input = nil
+        hasSound = false
+        frame = [Float](repeating: 0, count: Self.fftSize)
     }
 
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
-        DispatchQueue.main.async {
-            // A stale report about a stream already replaced must not tear down the new one.
-            guard self.stream === stream else { return }
-            self.running = false
-            self.stream = nil
-            self.processSamples(from: nil)
-            if self.isReactive { self.isReactive = false }
-            self.failed(error)
+    private func publish(_ active: Bool, token: UInt64) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isCurrent(token), !self.processes.isEmpty else { return }
+            #if ISLAND_PREVIEW
+            if active { NSLog("DynamicIsland: player visualizer received a non-silent signal") }
+            #endif
+            self.isReactive = active
         }
     }
 
-    /// Try again if it's still wanted (for example the display changed), each time after a longer pause.
-    private func failed(_ error: Error) {
-        guard let delay = retry.failed(error) else { return }
-        // A touch later than the delay, so that `allows` is already true.
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.05) { [weak self] in
-            if self?.wantActive == true { self?.startCapture() }
+    private func analyze(sampleRate: Float, token: UInt64) {
+        // macOS can supply zero-filled buffers until the user grants access.
+        // Keep the fallback animation until the first actual sound arrives.
+        if !hasSound {
+            guard frame.contains(where: { abs($0) > 0.000001 }) else { return }
+            hasSound = true
+            retry.started()
+            publish(true, token: token)
         }
-    }
-
-    // MARK: - Receiving audio
-
-    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .audio, stream === sampleStream, let mono = Self.monoSamples(from: sampleBuffer) else { return }
-        pending.append(contentsOf: mono)
-        guard pending.count >= Self.fftSize else { return }
-        let frame = Array(pending.suffix(Self.fftSize))
-        pending.removeAll(keepingCapacity: true)
-
         let bands = Self.spectrum(frame, sampleRate: sampleRate, fft: fft, hann: hann)
         lock.lock()
-        var dyn = [Float](repeating: 0, count: Self.bandCount)
-        for i in 0..<Self.bandCount {
-            let raw = bands[i]
-            // Ceiling snaps up to the loud and lowers slowly; floor does the opposite. Stretch the band's span into 0…1.
-            ceil[i] = raw > ceil[i] ? raw : ceil[i] + (raw - ceil[i]) * 0.06
-            floor[i] = raw < floor[i] ? raw : floor[i] + (raw - floor[i]) * 0.06
-            let span = ceil[i] - floor[i]
-            let d = span > 0.05 ? min(max((raw - floor[i]) / span, 0), 1) : 0
-            dyn[i] = pow(d, 1.8)        // gamma squeezes the middle and keeps the peaks — bars drop lower
-        }
-        // Per-frame contrast: subtract a fraction of the mean — the band that's sounding now stands out, the rest drop.
-        // Otherwise dense, loud music keeps all bars up in a clump — this way they dance separately.
-        let mean = dyn.reduce(0, +) / Float(Self.bandCount)
-        for i in 0..<Self.bandCount {
-            let target = min(max((dyn[i] - mean * 0.6) * 1.5, 0), 1)
-            // Fast rise, gentle fall — like a real equalizer stack.
-            levels[i] = target > levels[i] ? target : levels[i] * 0.8 + target * 0.2
+        if generation == token { consume(bands, at: ProcessInfo.processInfo.systemUptime) }
+        lock.unlock()
+    }
+
+    // All setters run on the main thread. Publish only after releasing the
+    // lock, since the view may immediately read the new values.
+    func browserBatch(_ frames: [[UInt8]], at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard let first = frames.first, frames.count <= 10,
+              frames.allSatisfy({ $0.count == Self.bandCount }) else { return }
+        lock.lock()
+        pending = frames
+        pendingIndex = 1
+        batchStart = time
+        consume(first.map { Float($0) / 255 }, at: time)
+        lock.unlock()
+        if !isReactive { isReactive = true }
+    }
+
+    func browserFrame(_ sample: [Float]?) {
+        let active = sample?.count == Self.bandCount
+        lock.lock()
+        if let sample, active {
+            pending = []
+            consume(sample, at: ProcessInfo.processInfo.systemUptime)
+        } else {
+            resetLevels()
         }
         lock.unlock()
+        if active != isReactive { isReactive = active }
+    }
 
-        // Reactive = capture is running and delivering frames (in silence the bars simply drop, not fake motion).
-        if !receivedFrames {
-            receivedFrames = true
-            DispatchQueue.main.async { [weak self] in
-                if self?.stream === stream { self?.isReactive = true }
-            }
+    private func resetLevels() {
+        pending = []
+        pendingIndex = 0
+        previousSample = nil
+        responses = Array(repeating: BandResponse(), count: Self.bandCount)
+        levels = Array(repeating: 0, count: Self.bandCount)
+    }
+
+    private func consume(_ bands: [Float], at time: TimeInterval) {
+        let elapsed = Float(min(0.25, max(1.0 / 120, time - (previousSample ?? (time - 1.0 / 30)))))
+        previousSample = time
+        // The 1.4 envelope closed by 6% and released by 20% per update.
+        // Keep that feel at 30 Hz even when the browser sends fewer frames.
+        let steps = elapsed * 30
+        let follow = 1 - pow(0.94, steps)
+        let release = pow(0.80, steps)
+        for i in 0..<Self.bandCount {
+            levels[i] = responses[i].update(bands[i], follow: follow, release: release)
         }
     }
 
-    /// Averages the channels into mono Float32 from a ScreenCaptureKit buffer.
-    private static func monoSamples(from sb: CMSampleBuffer) -> [Float]? {
-        guard let format = CMSampleBufferGetFormatDescription(sb),
-              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
-              asbd.mFormatID == kAudioFormatLinearPCM,
-              asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0 else { return nil }
+    /// Each band uses its own recent range. Even a quiet band can accent
+    /// a change in level, and a sustained note settles between attacks.
+    private struct BandResponse {
+        private var low: Float = 1
+        private var high: Float = 0
+        private var level: Float = 0
 
-        // First learn the required list size (for non-interleaved stereo that's two buffers),
-        // then allocate and fill it — otherwise the call would return an "array too small" error for stereo.
-        var needed = 0
-        guard CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sb, bufferListSizeNeededOut: &needed, bufferListOut: nil, bufferListSize: 0,
-            blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
-            flags: 0, blockBufferOut: nil) == noErr, needed > 0 else { return nil }
+        mutating func update(_ sample: Float, follow: Float, release: Float) -> Float {
+            let x = min(1, max(0, sample))
+            high = max(x, high + (x - high) * follow)
+            low = min(x, low + (x - low) * follow)
+            guard x > 0 else { level = 0; return 0 }
 
-        let raw = UnsafeMutableRawPointer.allocate(byteCount: needed, alignment: MemoryLayout<AudioBufferList>.alignment)
-        defer { raw.deallocate() }
-        let ablPtr = raw.assumingMemoryBound(to: AudioBufferList.self)
-        var blockBuffer: CMBlockBuffer?
-        guard CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sb, bufferListSizeNeededOut: nil, bufferListOut: ablPtr, bufferListSize: needed,
-            blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
-            flags: 0, blockBufferOut: &blockBuffer) == noErr else { return nil }
-
-        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
-        if asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0 {
-            // Channels in separate buffers — average element-wise.
-            let frames = Int(buffers[0].mDataByteSize) / MemoryLayout<Float>.size
-            guard frames > 0 else { return nil }
-            var mono = [Float](repeating: 0, count: frames)
-            var used = 0
-            for buffer in buffers {
-                guard let data = buffer.mData else { continue }
-                let ptr = data.bindMemory(to: Float.self, capacity: frames)
-                vDSP_vadd(mono, 1, ptr, 1, &mono, 1, vDSP_Length(frames))
-                used += 1
-            }
-            if used > 1 { var scale = 1 / Float(used); vDSP_vsmul(mono, 1, &scale, &mono, 1, vDSP_Length(frames)) }
-            return mono
-        } else {
-            // Interleaved channels in one buffer.
-            guard let buffer = buffers.first, let data = buffer.mData else { return nil }
-            let channels = Int(asbd.mChannelsPerFrame)
-            let total = Int(buffer.mDataByteSize) / MemoryLayout<Float>.size
-            let frames = channels > 0 ? total / channels : total
-            guard frames > 0 else { return nil }
-            let ptr = data.bindMemory(to: Float.self, capacity: total)
-            var mono = [Float](repeating: 0, count: frames)
-            for f in 0..<frames {
-                var sum: Float = 0
-                for c in 0..<channels { sum += ptr[f * channels + c] }
-                mono[f] = sum / Float(channels)
-            }
-            return mono
+            // Keep small changes visible in quiet bands without stretching
+            // tiny fluctuations of a sustained loud note into full hits.
+            let span = max(high - low, 0.030, 0.070 * x)
+            let position = (x - low) / span
+            // Restore 1.4's deep valleys and sharp accents. A fixed knee
+            // replaces the cross-band mean so a kick cannot mute the treble.
+            let knee: Float = 0.22
+            let accent = max(0, pow(position, 1.8) - knee) / (1 - knee)
+            let peak = min(0.68 + 0.22 * x * x, sqrt(x / 0.19))
+            let target = accent * peak
+            level = max(target, target + (level - target) * release)
+            return level
         }
     }
 
