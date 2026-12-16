@@ -9,12 +9,12 @@
 "For web players, enable in %@: View → Developer → Allow JavaScript from Apple Events" = "Для веб-плееров включите в %@: Вид → Разработчик → Разрешить JavaScript из событий Apple";
 "Music (Music, Spotify)" = "Музыка (Music, Spotify)";
 "Music from browser (Safari, Chrome, Brave, Edge, Arc)" = "Музыка из браузера (Safari, Chrome, Brave, Edge, Arc)";
-"Sound visualizer (screen recording)" = "Визуализатор звука (запись экрана)";
+"Sound visualizer" = "Визуализатор";
 "Charging & low battery" = "Зарядка и низкий заряд";
 "Volume" = "Громкость";
 "Audio devices" = "Аудиоустройства";
 "Expand on hover" = "Раскрывать при наведении";
-"Trackpad haptics" = "Тактильный отклик";
+"Trackpad haptics" = "Тактильный отклик трекпада";
 "Show in fullscreen" = "Показывать в полноэкранном режиме";
 "Island on displays without a notch" = "Остров на дисплеях без выреза";
 "Menu bar icon" = "Значок в строке меню";
@@ -61,9 +61,10 @@
 "Keep the island over fullscreen apps." = "Показывать остров поверх полноэкранных приложений.";
 "The icon that opens this menu." = "Значок, открывающий это меню.";
 "Updates" = "Обновления";
-"Where the island lives" = "Где находится остров";
+"Where the island lives" = "Расположение острова";
 "A virtual notch at the top centre of the screen." = "Виртуальный вырез вверху по центру экрана.";
-"Needs the Screen Recording permission; only the audio is used." = "Нужно разрешение на запись экрана; используется только звук.";
+"Uses system audio to animate the bars. No screen access needed." = "Полоски реагируют на системный звук. Доступ к экрану не нужен.";
+"The sound visualizer requires macOS 14.2 or later." = "Для визуализатора звука нужна macOS 14.2 или новее.";
 "Music" = "Музыка";
 "Alerts" = "Уведомления";
 "Experimental" = "Экспериментально";
@@ -104,10 +105,12 @@
 "Downloads: %d" = "Загрузок: %d";
 "Download progress" = "Ход загрузок";
 "Files going to the Downloads folder, from apps that report their progress to macOS." = "Файлы, загружаемые в папку «Загрузки», из программ, которые сообщают macOS о ходе загрузки.";
-"Activities" = "Активности";
+"Activities" = "События";
 
 "Codex activity" = "Активность Codex";
-"Shows work and approval requests from the optional Codex hooks." = "Показывает ход работы и запросы разрешений после подключения обработчиков Codex.";
+"Shows when Codex is working or has finished." = "Показывает ход и завершение работы.";
+"Codex approval alerts" = "Запросы доступа Codex";
+"Enable only for manual approvals. Automatic reviews also trigger these alerts." = "Включайте только для ручного подтверждения. Автопроверки тоже вызывают эти уведомления.";
 "Review request" = "Нужен ответ";
 "Working" = "В работе";
 "Finished" = "Завершено";
@@ -125,3 +128,51 @@
 "Audio output" = "Вывод звука";
 "No audio outputs available" = "Нет доступных устройств";
 "Output unavailable" = "Выход недоступен";
+"Connected" = "Подключено";
+"Charging case" = "Зарядный футляр";
+"Left AirPod" = "Левый наушник";
+"Right AirPod" = "Правый наушник";
+"Headphones" = "Наушники";
+"Buffering" = "Загрузка";
+"Replay AirPods animation" = "Повторить анимацию AirPods";
+
+/* Source selection and display overrides */
+"Player" = "Плеер";
+"Choose a player or swipe to switch" = "Выберите плеер или смахните для переключения";
+"Pin player" = "Закрепить плеер";
+"Unavailable" = "Недоступен";
+"Use default" = "По умолчанию";
+"On" = "Вкл.";
+"Off" = "Выкл.";
+"Activities on this display" = "Активности на этом экране";
+"Only activities enabled in Content can appear here." = "Здесь доступны только активности, включённые в разделе «Содержимое».";
+"Reset this display" = "Сбросить настройки этого экрана";
+"Customize" = "Настроить";
+"Display defaults" = "Общие настройки";
+"Per-display settings" = "Настройки отдельных экранов";
+"Choose display" = "Выберите экран";
+
+
+/* Preferences */
+"Language" = "Язык";
+"System default" = "Как в системе";
+"Interaction" = "Управление";
+"Right-click the island to open the menu at any time." = "Меню можно открыть правым кликом по острову.";
+"Music and Spotify" = "Музыка и Spotify";
+"Web players" = "Плееры в браузере";
+"Players" = "Плееры";
+"Animation" = "Анимация";
+"No capture" = "Без захвата";
+"Follow player audio" = "В такт плееру";
+"The bars animate in the artwork’s colors without capturing the screen or audio." = "Полоски двигаются в цветах обложки. Остров не захватывает экран и звук.";
+"Now Playing from any app" = "Плееры из других приложений";
+"Uses a private macOS interface and may stop working after a system update." = "Использует закрытый интерфейс macOS. После обновления системы эта функция может перестать работать.";
+"Volume changes" = "Изменение громкости";
+"Drag files between apps using the island." = "Перетаскивайте файлы между приложениями через остров.";
+"Checks GitHub for a new version every 12 hours." = "Проверяет наличие новой версии на GitHub каждые 12 часов.";
+"These choices apply to this display only. Enable the corresponding features in Music and Activities." = "Эти настройки действуют только для выбранного экрана. Сами функции включаются в разделах «Музыка» и «События».";
+
+
+"Capture player audio if needed" = "Захватывать звук, если нет данных о частотах";
+"Only for the selected player. All tabs of the selected browser may be heard. Some apps may hide sensitive content." = "Только у выбранного плеера. В браузере может учитываться звук всех вкладок. Некоторые приложения могут скрывать конфиденциальные данные.";
+"YouTube and Yandex Music can send levels directly in Safari and Chrome. Yandex Music in Safari may use up to 8 MB extra per track." = "В Safari и Chrome YouTube и Яндекс Музыка могут передавать частоты напрямую. В Safari для Яндекс Музыки может потребоваться до 8 МБ на трек.";

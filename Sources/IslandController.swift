@@ -58,6 +58,7 @@ final class IslandWindow {
     let displayID: CGDirectDisplayID
     private let host: IslandHostingView
     private var hoverWatch: Timer?
+    private var menuBarHeight: CGFloat = 0
 
     init(model: IslandModel, displayID: CGDirectDisplayID) {
         self.model = model
@@ -94,25 +95,27 @@ final class IslandWindow {
 
     func applyFullscreenBehavior() {
         var behavior: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-        if model.settings.showInFullscreen { behavior.insert(.fullScreenAuxiliary) }
+        if model.profile.fullscreen ?? model.settings.showInFullscreen { behavior.insert(.fullScreenAuxiliary) }
         panel.collectionBehavior = behavior
     }
 
     /// Fits the island to this display's notch — measured, so it follows the real size and display scaling —
     /// or to a virtual one on a display without a cutout.
     func place(on screen: NSScreen) {
-        let centre: CGFloat
-        if let notch = screen.notch {
-            model.isVirtual = false
-            model.scale = 1
-            model.notch = notch.size
-            centre = notch.centre
-        } else {
-            model.isVirtual = true
-            model.scale = model.settings.virtualScale > 0 ? CGFloat(model.settings.virtualScale) : screen.autoScale
-            model.notch = screen.virtualNotch
-            centre = screen.frame.midX
-        }
+        // The system menu bar does not grow with a custom island scale.
+        menuBarHeight = max(screen.safeAreaInsets.top, NSStatusBar.system.thickness)
+        model.configureDisplay(screen.uuid)
+        applyFullscreenBehavior()
+        let notch = screen.notch
+        let scale = model.profile.scaleFactor(notched: notch != nil, global: model.settings.virtualScale,
+                                              automatic: screen.autoScale)
+        let centre = notch?.centre ?? screen.frame.midX
+        var size = notch?.size ?? screen.virtualNotch
+        // Keep the physical camera gap at its measured width when enlarging the UI.
+        if notch != nil { size.width /= scale }
+        if model.isVirtual != (notch == nil) { model.isVirtual = notch == nil }
+        if model.scale != scale { model.scale = scale }
+        if model.notch != size { model.notch = size }
         let frame = NSRect(x: centre - canvas.width / 2, y: screen.frame.maxY - canvas.height,
                            width: canvas.width, height: canvas.height)
         model.canvasWidth = frame.width
@@ -123,6 +126,8 @@ final class IslandWindow {
     func close() {
         hoverWatch?.invalidate()
         panel.orderOut(nil)
+        // AppKit may retain a closed panel. Detach its bars immediately on disconnect.
+        panel.contentView = nil
         panel.close()
     }
 
@@ -149,7 +154,7 @@ final class IslandWindow {
                       width: (IslandModel.bubbleGap + model.bubbleSize + 3) * scale, height: height + 7)
     }
 
-    func pointerMoved() {
+    func pointerMoved(to location: CGPoint = NSEvent.mouseLocation, buttonsDown: Bool = NSEvent.pressedMouseButtons != 0) {
         guard panel.isVisible else { return }
         // A display that doesn't carry the island lets everything through.
         guard model.isShown else {
@@ -157,7 +162,13 @@ final class IslandWindow {
             if model.isHovering { model.pointerExited() }
             return
         }
-        let location = NSEvent.mouseLocation
+        let point = CGPoint(x: location.x - panel.frame.midX, y: panel.frame.maxY - location.y)
+        if model.routeToMenu(at: point, barHeight: menuBarHeight, buttonsDown: buttonsDown) {
+            // Give the very first click to macOS, even while the island is animating.
+            if !panel.ignoresMouseEvents { panel.ignoresMouseEvents = true }
+            watchHover()
+            return
+        }
         let overBubble = bubbleRect?.contains(location) ?? false
         let inside = overBubble || islandRect.contains(location)
         if model.isFileTarget && (!inside || !model.canReceiveFiles) { model.targetFiles(false) }
@@ -180,7 +191,7 @@ final class IslandWindow {
         let timer = Timer(timeInterval: 0.3, repeats: true) { [weak self] timer in
             guard let self else { return timer.invalidate() }
             self.pointerMoved()
-            if !self.model.isHovering && !self.model.isExpanded {
+            if !self.model.isHovering && !self.model.isExpanded && !self.model.exposesMenuBar {
                 timer.invalidate()
                 self.hoverWatch = nil
             }
@@ -201,6 +212,7 @@ final class IslandController {
     private var monitors: [Any] = []
     private var installation: IslandAlert.Kind?
     private var swipe = SwipeRecognizer()
+    private var swipingPlayer = false
     /// The display the island follows in `.follow` mode, and the one it's about to move to.
     private var followed: CGDirectDisplayID?
     private var pendingFollow: (id: CGDirectDisplayID, work: DispatchWorkItem)?
@@ -219,11 +231,11 @@ final class IslandController {
 
         let moves: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged]
         // While the app isn't active, mouse movements only reach the global monitor.
-        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: moves, handler: { [weak self] _ in
-            self?.pointerMoved()
+        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: moves, handler: { [weak self] event in
+            self?.pointerMoved(event)
         }) { monitors.append(monitor) }
         if let monitor = NSEvent.addLocalMonitorForEvents(matching: moves, handler: { [weak self] event in
-            self?.pointerMoved()
+            self?.pointerMoved(event)
             return event
         }) { monitors.append(monitor) }
         if let monitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown, handler: { [weak self] event in
@@ -234,13 +246,20 @@ final class IslandController {
         }) { monitors.append(monitor) }
     }
 
-    func applyFullscreenBehavior() {
-        windows.values.forEach { $0.applyFullscreenBehavior() }
-    }
-
     func setPendingUpdate(_ version: String?) {
         windows.values.forEach { $0.model.pendingUpdate = version }
     }
+
+    #if ISLAND_PREVIEW
+    func previewAirPods() {
+        guard installation == nil else { return }
+        for window in windows.values where !window.model.isFileTarget {
+            let model = window.model
+            model.collapse()
+            model.show(Snapshots.airPodsSample, replay: true)
+        }
+    }
+    #endif
 
     /// An alert goes to every display's island; only the visible ones show it.
     func show(_ kind: IslandAlert.Kind) {
@@ -264,7 +283,6 @@ final class IslandController {
             let window = windows[screen.displayID] ?? {
                 let window = IslandWindow(model: makeModel(), displayID: screen.displayID)
                 if let installation { window.model.show(installation) }
-                window.applyFullscreenBehavior()
                 windows[screen.displayID] = window
                 return window
             }()
@@ -275,7 +293,10 @@ final class IslandController {
 
     private func refreshActive() {
         let active = activeDisplays()
-        for (id, window) in windows { window.model.setShown(active.contains(id)) }
+        for (id, window) in windows {
+            window.model.setShown(active.contains(id))
+            window.pointerMoved()
+        }
     }
 
     private func activeDisplays() -> Set<CGDirectDisplayID> {
@@ -305,8 +326,11 @@ final class IslandController {
 
     // MARK: - Mouse
 
-    private func pointerMoved() {
-        windows.values.forEach { $0.pointerMoved() }
+    private func pointerMoved(_ event: NSEvent) {
+        // Keep the original samples even when several moves arrive on the same run-loop turn.
+        let point = event.locationInWindow
+        let location = event.window?.convertPoint(toScreen: point) ?? point
+        windows.values.forEach { $0.pointerMoved(to: location, buttonsDown: event.type != .mouseMoved) }
         followCursor()
     }
 
@@ -325,7 +349,9 @@ final class IslandController {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pendingFollow = nil
-            let busy = self.windows.values.contains { $0.model.isExpanded || $0.model.alert != nil }
+            let busy = self.installation != nil || self.windows.values.contains {
+                $0.model.isShown && ($0.model.isExpanded || $0.model.alert != nil)
+            }
             guard !busy, Self.screenUnderCursor()?.displayID == id else { return }
             self.followed = id
             self.refreshActive()
@@ -340,12 +366,17 @@ final class IslandController {
         guard event.hasPreciseScrollingDeltas, event.momentumPhase.isEmpty else { return true }
         if event.phase.contains(.began) {
             swipe.begin()
+            let point = event.locationInWindow
+            let frame = window.panel.frame
+            let local = CGPoint(x: (point.x - frame.width / 2) / window.model.scale,
+                                y: (frame.height - point.y) / window.model.scale)
+            swipingPlayer = window.model.isPlayerTarget(local)
             window.model.gestureBegan()
         }
         // The deltas follow the content; turn them into the direction of the fingers.
         let sign: CGFloat = event.isDirectionInvertedFromDevice ? 1 : -1
         if let direction = swipe.move(dx: sign * event.scrollingDeltaX, dy: sign * event.scrollingDeltaY) {
-            window.model.swipe(direction)
+            window.model.swipe(direction, overPlayer: swipingPlayer)
         }
         if !event.phase.isDisjoint(with: [.ended, .cancelled]) {
             swipe.end()

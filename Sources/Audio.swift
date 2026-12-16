@@ -9,6 +9,7 @@ final class AudioMonitor {
         let uid: String
         let name: String
         let symbol: String
+        var isBluetooth: Bool = false
     }
 
     static var currentOutput: AudioDeviceID {
@@ -16,9 +17,8 @@ final class AudioMonitor {
              AudioDeviceID(kAudioObjectUnknown))
     }
 
-    /// Only enumerate when opening the menu or confirming a selection. A microphone
-    /// can have a device ID without any output streams or support for default output.
-    static func outputs() -> [Output] {
+    /// The connection watcher only needs Bluetooth outputs, not microphones or taps.
+    static func outputs(bluetoothOnly: Bool = false) -> [Output] {
         let system = AudioObjectID(kAudioObjectSystemObject)
         var list = address(kAudioHardwarePropertyDevices)
         var size: UInt32 = 0
@@ -32,6 +32,8 @@ final class AudioMonitor {
         }
         guard status == noErr else { return [] }
         return ids.prefix(Int(size) / stride).compactMap { id in
+            let bluetooth = isBluetooth(id)
+            if bluetoothOnly && !bluetooth { return nil }
             let output = kAudioDevicePropertyScopeOutput
             var streams = address(kAudioDevicePropertyStreams, scope: output)
             var bytes: UInt32 = 0
@@ -41,7 +43,8 @@ final class AudioMonitor {
                   AudioObjectGetPropertyDataSize(id, &streams, 0, nil, &bytes) == noErr, bytes > 0,
                   let uid = string(id, kAudioDevicePropertyDeviceUID), !uid.isEmpty else { return nil }
             let title = name(of: id)
-            return Output(id: id, uid: uid, name: title, symbol: symbol(for: id, name: title))
+            return Output(id: id, uid: uid, name: title, symbol: symbol(for: id, name: title),
+                          isBluetooth: bluetooth)
         }
     }
 
@@ -62,7 +65,9 @@ final class AudioMonitor {
     /// 'vmvc' — the device's main volume, the one the keys change.
     private static let mainVolume: AudioObjectPropertySelector = 0x766D_7663
 
-    var onAlert: ((IslandAlert.Kind) -> Void)?
+    let devices = AirPodsMonitor()
+    var onOutputChange: (() -> Void)?
+    var onVolume: ((IslandAlert.Kind) -> Void)?
 
     private let system = AudioObjectID(kAudioObjectSystemObject)
     private var device = AudioObjectID(kAudioObjectUnknown)
@@ -74,6 +79,11 @@ final class AudioMonitor {
     func start() {
         var address = Self.address(kAudioHardwarePropertyDefaultOutputDevice)
         AudioObjectAddPropertyListenerBlock(system, &address, .main) { [weak self] _, _ in self?.attach(announce: true) }
+        var list = Self.address(kAudioHardwarePropertyDevices)
+        AudioObjectAddPropertyListenerBlock(system, &list, .main) { [weak self] _, _ in
+            self?.devices.devicesChanged(Self.outputs(bluetoothOnly: true))
+        }
+        devices.devicesChanged(Self.outputs(bluetoothOnly: true), initial: true)
         attach(announce: false)
     }
 
@@ -95,7 +105,10 @@ final class AudioMonitor {
         guard announce else { return }
         quietUntil = Date().addingTimeInterval(1)
         let title = Self.name(of: current)
-        onAlert?(.device(name: title, symbol: Self.symbol(for: current, name: title)))
+        onOutputChange?()
+        devices.selected(Output(id: current, uid: Self.string(current, kAudioDevicePropertyDeviceUID) ?? "",
+                                name: title, symbol: Self.symbol(for: current, name: title),
+                                isBluetooth: Self.isBluetooth(current)))
     }
 
     private func volumeChanged(on source: AudioObjectID) {
@@ -104,7 +117,7 @@ final class AudioMonitor {
         guard new.level != last?.level || new.muted != last?.muted else { return }
         last = new
         guard Date() > quietUntil else { return }
-        onAlert?(.volume(level: Double(new.level), muted: new.muted || new.level == 0))
+        onVolume?(.volume(level: Double(new.level), muted: new.muted || new.level == 0))
     }
 
     private func volume() -> (level: Float32, muted: Bool) {
@@ -120,6 +133,11 @@ final class AudioMonitor {
 
     private static func name(of device: AudioObjectID) -> String {
         string(device, kAudioObjectPropertyName) ?? L("Audio device")
+    }
+
+    private static func isBluetooth(_ device: AudioObjectID) -> Bool {
+        let type = read(device, address(kAudioDevicePropertyTransportType), UInt32(0))
+        return type == kAudioDeviceTransportTypeBluetooth || type == kAudioDeviceTransportTypeBluetoothLE
     }
 
     private static func symbol(for device: AudioObjectID, name title: String) -> String {

@@ -1,14 +1,5 @@
 import SwiftUI
 
-private let uiLocale = Locale.current
-
-private func dateFormatter(_ format: String) -> DateFormatter {
-    let formatter = DateFormatter()
-    formatter.locale = uiLocale
-    formatter.dateFormat = format
-    return formatter
-}
-
 /// The expanded island: a status strip beside the notch, the player or clock below it, and the timer at the bottom.
 struct ExpandedView: View {
     @ObservedObject var model: IslandModel
@@ -23,15 +14,15 @@ struct ExpandedView: View {
             if model.showsMusic, let track = model.media.track {
                 MusicPanel(model: model, track: track)
             } else {
-                ClockPanel(hint: model.media.setupHint)
+                ClockPanel(hint: model.allows(.music) ? model.media.setupHint?.text : nil)
             }
             if model.showsCodexPanel {
                 CodexPanel(status: model.codexPanelStatus)
             }
-            if let download = model.downloads.state {
+            if model.showsDownloads, let download = model.downloads.state {
                 DownloadPanel(download: download)
             }
-            TimerPanel(timer: model.timer)
+            if model.allows(.timer) { TimerPanel(timer: model.timer) }
         }
         .padding(.horizontal, 20)
         .frame(width: IslandModel.expandedWidth, height: model.expandedHeight, alignment: .top)
@@ -46,11 +37,8 @@ struct StatusStrip: View {
         // The notch itself covers the middle of the strip, so the content is pushed to the edges.
         HStack(spacing: 0) {
             HStack(spacing: 5) {
-                if model.showsMusic {
-                    if let icon = model.media.activeIcon {
-                        Image(nsImage: icon).resizable().frame(width: 15, height: 15)
-                    }
-                    if model.pendingUpdate == nil { Text(model.media.activeName) }
+                if model.allows(.music) && (model.showsMusic || model.media.pinnedID != nil) {
+                    PlayerPicker(model: model, compact: model.pendingUpdate != nil)
                 }
                 if let version = model.pendingUpdate {
                     Button { model.openUpdate?() } label: {
@@ -64,8 +52,10 @@ struct StatusStrip: View {
                         .background(Palette.green.opacity(0.16), in: Capsule())
                     }
                     .buttonStyle(IslandButtonStyle())
+                    .layoutPriority(1)
                 }
             }
+            .frame(maxWidth: (IslandModel.expandedWidth - model.notch.width) / 2 - 20, alignment: .leading)
             Spacer(minLength: 0)
             HStack(spacing: 5) {
                 OutputPicker(model: model).frame(width: 24, height: min(24, model.notch.height))
@@ -132,7 +122,7 @@ struct MusicPanel: View {
             ProgressRow(model: model, track: track)
                 .padding(.top, 12)
 
-            if let hint = media.hint {
+            if let hint = media.hint?.text {
                 Text(hint)
                     .font(.system(size: 11))
                     .foregroundStyle(Palette.secondary)
@@ -203,13 +193,18 @@ struct ProgressRow: View {
     var track: Track
     @StateObject private var scrub = ScrubSession()
     @GestureState private var dragging = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1, paused: !track.isAdvancing || dragging)) { context in
+        let loading = model.isShown && !dragging && scrub.position == nil && track.duration > 0
+            ? model.media.bufferingStart : nil
+        let moving = loading != nil && !reduceMotion
+        TimelineView(.animation(minimumInterval: moving ? 1.0 / 30 : 1,
+                               paused: !moving && (!track.isAdvancing || dragging))) { context in
             let position = scrub.position ?? track.position(at: max(track.stamp, context.date))
             HStack(spacing: 8) {
                 Text(fmtClock(position)).frame(width: 40, alignment: .leading)
-                scrubber(position)
+                scrubber(position, shimmer: loading.map { moving ? context.date.timeIntervalSince($0) : 0.5 })
                 Text(track.duration > 0 ? "−" + fmtClock(track.duration - position) : "")
                     .frame(width: 44, alignment: .trailing)
             }
@@ -229,10 +224,16 @@ struct ProgressRow: View {
         model.endInteraction()
     }
 
-    private func scrubber(_ position: TimeInterval) -> some View {
+    private func scrubber(_ position: TimeInterval, shimmer: TimeInterval?) -> some View {
         GeometryReader { geometry in
-            LevelBar(fraction: track.duration > 0 ? position / track.duration : 0,
-                     height: dragging ? 8 : 5)
+            let fraction = track.duration > 0 ? position / track.duration : 0
+            LevelBar(fraction: fraction, height: dragging ? 8 : 5)
+                .overlay {
+                    if let shimmer {
+                        BufferingGlint(fraction: fraction, elapsed: shimmer)
+                            .allowsHitTesting(false)
+                    }
+                }
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .transaction { $0.animation = nil }
@@ -258,22 +259,27 @@ struct ClockPanel: View {
     static let height: CGFloat = 74
     var hint: String?
 
-    private static let time = dateFormatter("HH:mm")
-    private static let weekday = dateFormatter("EEEE")
-    private static let day = dateFormatter("d MMMM")
+    @Environment(\.locale) private var locale
+
+    private func format(_ date: Date, _ pattern: String) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.dateFormat = pattern
+        return formatter.string(from: date)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             TimelineView(.everyMinute) { context in
                 HStack(alignment: .lastTextBaseline, spacing: 14) {
-                    Text(Self.time.string(from: context.date))
+                    Text(format(context.date, "HH:mm"))
                         .font(.system(size: 40, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(.white)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(Self.weekday.string(from: context.date).capitalized(with: uiLocale))
+                        Text(format(context.date, "EEEE").capitalized(with: locale))
                             .foregroundStyle(.white)
-                        Text(Self.day.string(from: context.date))
+                        Text(format(context.date, "d MMMM"))
                             .foregroundStyle(Palette.secondary)
                     }
                     .font(.system(size: 13, weight: .medium))

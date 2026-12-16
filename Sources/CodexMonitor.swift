@@ -13,6 +13,16 @@ final class CodexMonitor: ObservableObject {
     var onFinish: (() -> Void)?
     var onPermission: (() -> Void)?
 
+    // PermissionRequest precedes both automatic review and a human prompt.
+    // Only users who review manually should see it as a request for attention.
+    var showPermissionRequests = false {
+        didSet {
+            guard oldValue && !showPermissionRequests else { return }
+            for key in turns.keys { turns[key]?.waiting = false }
+            publish()
+        }
+    }
+
     private struct Turn {
         var waiting: Bool
         var expires: Date
@@ -50,6 +60,7 @@ final class CodexMonitor: ObservableObject {
     func receive(_ event: CodexEvent, now: Date = Date()) {
         let id = event.key
         let old = turns[id]
+        let waiting = event.kind == .permission && showPermissionRequests
         switch event.kind {
         case .start, .permission, .progress:
             if event.kind == .start {
@@ -58,7 +69,7 @@ final class CodexMonitor: ObservableObject {
                 return
             }
             guard old != nil || turns.count < 64 else { return }
-            turns[id] = Turn(waiting: event.kind == .permission, expires: now.addingTimeInterval(3600))
+            turns[id] = Turn(waiting: waiting, expires: now.addingTimeInterval(3600))
         case .stop, .interrupt:
             guard !ended.contains(id) else { return }
             turns.removeValue(forKey: id)
@@ -67,7 +78,7 @@ final class CodexMonitor: ObservableObject {
         }
         publish()
         if event.kind == .stop { onFinish?() }
-        if event.kind == .permission && old?.waiting != true { onPermission?() }
+        if waiting && old?.waiting != true { onPermission?() }
     }
 
     func expire(at now: Date) {

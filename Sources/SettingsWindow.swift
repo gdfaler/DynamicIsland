@@ -7,6 +7,11 @@ final class LoginItem: ObservableObject {
     @Published private(set) var isEnabled = SMAppService.mainApp.status == .enabled
     @Published var error: String?
 
+    func refresh() {
+        let enabled = SMAppService.mainApp.status == .enabled
+        if isEnabled != enabled { isEnabled = enabled }
+    }
+
     func set(_ on: Bool) {
         do {
             if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
@@ -14,19 +19,20 @@ final class LoginItem: ObservableObject {
         } catch {
             self.error = error.localizedDescription
         }
-        isEnabled = SMAppService.mainApp.status == .enabled
+        refresh()
     }
 }
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general, displays, content, about
+    case general, music, content, displays, about
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .general: return L("General")
         case .displays: return L("Displays")
-        case .content: return L("Content")
+        case .music: return L("Music")
+        case .content: return L("Activities")
         case .about: return L("About")
         }
     }
@@ -35,7 +41,8 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         switch self {
         case .general: return "gearshape.fill"
         case .displays: return "display"
-        case .content: return "music.note"
+        case .music: return "music.note"
+        case .content: return "bell.fill"
         case .about: return "info.circle.fill"
         }
     }
@@ -44,15 +51,22 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         switch self {
         case .general: return Color(white: 0.55)
         case .displays: return .blue
-        case .content: return .pink
+        case .music: return .pink
+        case .content: return .orange
         case .about: return .teal
         }
     }
 }
 
-final class SettingsNavigation: ObservableObject {
+final class SettingsWindowState: NSObject, ObservableObject, NSWindowDelegate {
+    @Published private(set) var isVisible = false
     @Published var page: SettingsPage = ProcessInfo.processInfo.environment["ISLAND_SETTINGS_PAGE"]
         .flatMap(SettingsPage.init(rawValue:)) ?? .general
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        isVisible = window.occlusionState.contains(.visible)
+    }
 }
 
 /// A System Settings–style icon: a white symbol on a colored rounded square.
@@ -71,7 +85,7 @@ private struct IconTile: View {
 }
 
 /// A switch with a title and a line of explanation under it.
-private struct SettingToggle: View {
+struct SettingToggle: View {
     var title: String
     var detail: String?
     @Binding var isOn: Bool
@@ -81,7 +95,7 @@ private struct SettingToggle: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                 if let detail {
-                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                    Text(detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -89,73 +103,188 @@ private struct SettingToggle: View {
     }
 }
 
-/// The settings window: a sidebar of pages and a grouped form for each, like System Settings.
+/// The artwork from the README, drawn in window-relative coordinates at any display scale.
+private struct SettingsWallpaper: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let isVisible: Bool
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: reduceMotion || !isVisible)) { tick in
+            waves(at: reduceMotion ? 0 : tick.date.timeIntervalSinceReferenceDate)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func waves(at time: TimeInterval) -> some View {
+        // Move the curves independently, keeping the gradient and window edges fixed.
+        let back = CGFloat(sin(time * .pi / 11))
+        let middle = CGFloat(sin(time * .pi / 14))
+        let front = CGFloat(sin(time * .pi / 9))
+
+        return Canvas { context, size in
+            func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                CGPoint(x: x * size.width, y: y * size.height)
+            }
+            func gradient(_ colors: [Int], from start: CGPoint, to end: CGPoint) -> GraphicsContext.Shading {
+                let stops = colors.map { rgb in
+                    Color(.sRGB, red: Double(rgb >> 16) / 255,
+                          green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255)
+                }
+                return .linearGradient(Gradient(colors: stops), startPoint: start, endPoint: end)
+            }
+            func wave(_ start: CGPoint, _ control1: CGPoint, _ control2: CGPoint, _ end: CGPoint,
+                      fill: GraphicsContext.Shading, blur: CGFloat = 0) {
+                var path = Path()
+                path.move(to: start)
+                path.addCurve(to: end, control1: control1, control2: control2)
+                path.addLine(to: point(1.2, 1.3))
+                path.addLine(to: point(-0.2, 1.3))
+                path.closeSubpath()
+                if blur > 0 {
+                    context.drawLayer { layer in
+                        layer.addFilter(.blur(radius: blur))
+                        layer.fill(path, with: fill)
+                    }
+                } else {
+                    context.fill(path, with: fill)
+                }
+            }
+
+            context.fill(Path(CGRect(origin: .zero, size: size)),
+                         with: gradient([0x7ee6fb, 0x738ef4, 0xb8a0fa, 0xffbd9b],
+                                        from: point(0, 0.7), to: point(1, 0)))
+            wave(point(-0.2, 0.68), point(0.42 + 0.04 * middle, -0.46 + 0.06 * back),
+                 point(0.8, 1.18 - 0.05 * back), point(1.2, -0.06),
+                 fill: gradient([0x2878f0, 0x4c52bb, 0xb25ae8, 0xff948d],
+                                from: point(0.02, 0.18), to: point(0.94, 0.8)), blur: 3)
+            wave(point(-0.2, -0.65), point(0.14 + 0.035 * back, 1.19 - 0.045 * middle),
+                 point(0.72, 0.18 + 0.055 * middle), point(1.2, 0.61),
+                 fill: gradient([0x7354cb, 0x262d91, 0x0f50ac, 0x83a5fb, 0xf8a8c4],
+                                from: point(1, 0.22), to: point(0, 0.93)))
+            wave(point(-0.2, 1.21), point(0.42, 0.32 + 0.065 * front),
+                 point(0.94 + 0.03 * middle, 1.14 - 0.05 * front), point(1.2, -0.04),
+                 fill: gradient([0xffb3d0, 0xba8df9, 0x435ef0, 0x3798ff, 0x7addfb],
+                                from: point(0.92, 0.22), to: point(0.25, 1.19)), blur: 0.8)
+        }
+    }
+}
+
+private struct SettingsPanel: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let dark = scheme == .dark
+        let tint = dark ? Color(red: 0.045, green: 0.045, blue: 0.11) : .white
+        let solid = reduceTransparency || contrast == .increased
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        content
+            .background(tint.opacity(solid ? 1 : (dark ? 0.58 : 0.62)))
+            .background(.ultraThinMaterial)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(.white.opacity(dark ? 0.16 : 0.55)).allowsHitTesting(false))
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject var settings: Settings
     @StateObject private var login = LoginItem()
-    @ObservedObject var navigation: SettingsNavigation
+    @StateObject private var selection = DisplaySelection()
+    @ObservedObject var windowState: SettingsWindowState
     var checkForUpdates: () -> Void
+    var replayAirPods: () -> Void
 
     var body: some View {
-        NavigationSplitView {
-            List(SettingsPage.allCases, selection: $navigation.page) { page in
-                Label {
-                    Text(page.title)
-                } icon: {
-                    IconTile(symbol: page.symbol, tint: page.tint)
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 9) {
+                    Image(nsImage: NSApp.applicationIconImage).resizable()
+                        .frame(width: 36, height: 36)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("DynamicIsland").font(.headline).lineLimit(1)
+                        Text(UpdateChecker.currentVersion).font(.caption).foregroundStyle(.secondary)
+                    }
                 }
-                .padding(.vertical, 2)
-                .tag(page)
+                .padding(.horizontal, 13)
+                .padding(.top, 12)
+                List(SettingsPage.allCases, selection: $windowState.page) { page in
+                    HStack(spacing: 9) {
+                        IconTile(symbol: page.symbol, tint: page.tint)
+                            .accessibilityHidden(true)
+                        Text(page.title)
+                    }
+                    .padding(.vertical, 4)
+                    .tag(page)
+                    .listRowSeparator(.hidden)
+                }
+                .listStyle(.inset)
+                .scrollContentBackground(.hidden)
             }
-            .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(190)
-            .toolbar(removing: .sidebarToggle)
-        } detail: {
-            detail
+            .frame(width: 186, height: 286)
+            .modifier(SettingsPanel())
+
+            VStack(alignment: .leading, spacing: 0) {
+                Text(windowState.page.title)
+                    .font(.title2.bold())
+                    .accessibilityAddTraits(.isHeader)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 14)
+                detail.id(windowState.page)
+                    .scrollContentBackground(.hidden)
+            }
+            .modifier(SettingsPanel())
         }
-        .frame(width: 720, height: 540)
+        .padding(12)
+        .environment(\.locale, settings.language.locale)
+        .id(settings.language)
+        .background { SettingsWallpaper(isVisible: windowState.isVisible).ignoresSafeArea() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            login.refresh()
+        }
+        .frame(minWidth: 670, idealWidth: 704, maxWidth: 960,
+               minHeight: 412, idealHeight: 480, maxHeight: 780)
     }
 
     @ViewBuilder private var detail: some View {
-        switch navigation.page {
+        switch windowState.page {
         case .general: general
         case .displays: displays
+        case .music: music
         case .content: content
         case .about: about
         }
     }
 
-    // MARK: Pages
-
     private var general: some View {
         Form {
             Section {
-                SettingToggle(title: L("Expand on hover"), detail: L("Opens the island when the cursor rests on it."),
-                              isOn: $settings.expandOnHover)
-                SettingToggle(title: L("Trackpad haptics"), detail: L("A light tap when the island opens or reacts."),
-                              isOn: $settings.haptics)
-                SettingToggle(title: L("Show in fullscreen"), detail: L("Keep the island over fullscreen apps."),
-                              isOn: $settings.showInFullscreen)
-                SettingToggle(title: L("Menu bar icon"), detail: L("The icon that opens this menu."),
-                              isOn: $settings.menuBarIcon)
+                Picker(L("Language"), selection: $settings.language) {
+                    Text(L("System default")).tag(AppLanguage.system)
+                    Text(verbatim: "Русский").tag(AppLanguage.ru)
+                    Text(verbatim: "English").tag(AppLanguage.en)
+                }
+                .pickerStyle(.menu)
                 SettingToggle(title: L("Launch at login"), detail: nil,
                               isOn: Binding(get: { login.isEnabled }, set: { login.set($0) }))
                 if let error = login.error {
                     Text(error).font(.caption).foregroundStyle(.red)
                 }
+                SettingToggle(title: L("Menu bar icon"), detail: L("Right-click the island to open the menu at any time."),
+                              isOn: $settings.menuBarIcon)
             }
             Section {
-                SettingToggle(title: L("Check for updates automatically"),
-                              detail: L("One request to the public GitHub Releases API every 12 hours; nothing else leaves your Mac."),
-                              isOn: $settings.updateCheck)
-                LabeledContent(L("Version"), value: UpdateChecker.currentVersion)
-                Button(L("Check for updates…"), action: checkForUpdates)
+                SettingToggle(title: L("Expand on hover"), detail: L("Opens the island when the cursor rests on it."),
+                              isOn: $settings.expandOnHover)
+                SettingToggle(title: L("Trackpad haptics"), detail: L("A light tap when the island opens or reacts."),
+                              isOn: $settings.haptics)
+                SettingToggle(title: L("Show in fullscreen"), detail: nil, isOn: $settings.showInFullscreen)
             } header: {
-                Text(L("Updates"))
+                Text(L("Interaction"))
             }
         }
         .formStyle(.grouped)
-        .scrollDisabled(true)
     }
 
     private var displays: some View {
@@ -169,8 +298,11 @@ struct SettingsView: View {
                 }
                 if settings.displayMode == .pinned {
                     Picker(L("Display"), selection: $settings.pinnedDisplay) {
-                        ForEach(NSScreen.screens, id: \.uuid) { screen in
-                            Text(screen.localizedName).tag(screen.uuid)
+                        if !selection.screens.contains(where: { $0.uuid == settings.pinnedDisplay }) {
+                            Text(L("Choose display")).tag(settings.pinnedDisplay)
+                        }
+                        ForEach(selection.screens, id: \.uuid) { screen in
+                            Text(selection.name(screen)).tag(screen.uuid)
                         }
                     }
                 }
@@ -178,65 +310,83 @@ struct SettingsView: View {
                 Text(L("Where the island lives"))
             }
             Section {
-                SettingToggle(title: L("Island on displays without a notch"),
-                              detail: L("A virtual notch at the top centre of the screen."),
-                              isOn: $settings.virtualIsland)
-                Picker(L("Look"), selection: $settings.virtualStyle) {
-                    Text(L("Hidden until needed")).tag(VirtualStyle.hidden)
-                    Text(L("Always visible")).tag(VirtualStyle.pill)
-                    Text(L("Always visible, expand on click")).tag(VirtualStyle.clickPill)
-                }
-                .disabled(!settings.virtualIsland)
-                Picker(L("Size"), selection: $settings.virtualScale) {
-                    Text(L("Automatic")).tag(0.0)
-                    ForEach([1.0, 1.25, 1.5, 1.75, 2.0], id: \.self) { scale in
-                        Text("\(Int(scale * 100)) %").tag(scale)
+                Picker(L("Customize"), selection: $selection.id) {
+                    Text(L("Display defaults")).tag("")
+                    ForEach(selection.screens, id: \.uuid) { screen in
+                        Text(selection.name(screen)).tag(screen.uuid)
                     }
                 }
-                .disabled(!settings.virtualIsland)
             } header: {
-                Text(L("Without a notch"))
+                Text(L("Per-display settings"))
+            }
+            if let screen = selection.screens.first(where: { $0.uuid == selection.id }) {
+                MonitorSettings(settings: settings, id: screen.uuid, notched: screen.notch != nil)
+                    .id(screen.uuid)
+            } else {
+                Section {
+                    SettingToggle(title: L("Island on displays without a notch"),
+                                  detail: L("A virtual notch at the top centre of the screen."),
+                                  isOn: $settings.virtualIsland)
+                    Picker(L("Look"), selection: $settings.virtualStyle) {
+                        Text(L("Hidden until needed")).tag(VirtualStyle.hidden)
+                        Text(L("Always visible")).tag(VirtualStyle.pill)
+                        Text(L("Always visible, expand on click")).tag(VirtualStyle.clickPill)
+                    }
+                    .disabled(!settings.virtualIsland)
+                    Picker(L("Size"), selection: $settings.virtualScale) {
+                        Text(L("Automatic")).tag(0.0)
+                        ForEach([1.0, 1.25, 1.5, 1.75, 2.0], id: \.self) { scale in
+                            Text("\(Int(scale * 100)) %").tag(scale)
+                        }
+                    }
+                    .disabled(!settings.virtualIsland)
+                } header: {
+                    Text(L("Without a notch"))
+                }
             }
         }
         .formStyle(.grouped)
-        .scrollDisabled(true)
+        .onAppear { selection.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            selection.refresh()
+        }
     }
 
-    private var content: some View {
+    private var music: some View {
         Form {
             Section {
-                SettingToggle(title: L("Music (Music, Spotify)"), detail: nil, isOn: $settings.music)
-                SettingToggle(title: L("Music from browser (Safari, Chrome, Brave, Edge, Arc)"), detail: nil,
-                              isOn: $settings.web)
-                SettingToggle(title: L("Sound visualizer (screen recording)"),
-                              detail: L("Needs the Screen Recording permission; only the audio is used."),
-                              isOn: $settings.reactiveViz)
+                SettingToggle(title: L("Music and Spotify"), detail: nil, isOn: $settings.music)
+                SettingToggle(title: L("Web players"), detail: "Safari, Chrome, Brave, Edge, Arc", isOn: $settings.web)
             } header: {
-                Text(L("Music"))
+                Text(L("Players"))
             }
             Section {
-                SettingToggle(title: L("Charging & low battery"), detail: nil, isOn: $settings.power)
-                SettingToggle(title: L("Volume"), detail: nil, isOn: $settings.volume)
-                SettingToggle(title: L("Audio devices"), detail: nil, isOn: $settings.devices)
+                if AudioMeter.supported {
+                    Picker(L("Animation"), selection: $settings.reactiveViz) {
+                        Text(L("No capture")).tag(false)
+                        Text(L("Follow player audio")).tag(true)
+                    }
+                    .pickerStyle(.menu)
+                    if settings.reactiveViz {
+                        SettingToggle(title: L("Capture player audio if needed"),
+                                      detail: L("Only for the selected player. All tabs of the selected browser may be heard. Some apps may hide sensitive content."),
+                                      isOn: $settings.captureIfNeeded)
+                    }
+                } else {
+                    Text(L("The sound visualizer requires macOS 14.2 or later."))
+                        .foregroundStyle(.secondary)
+                }
             } header: {
-                Text(L("Alerts"))
+                Text(L("Sound visualizer"))
+            } footer: {
+                Text(settings.reactiveViz && AudioMeter.supported
+                     ? L("YouTube and Yandex Music can send levels directly in Safari and Chrome. Yandex Music in Safari may use up to 8 MB extra per track.")
+                     : L("The bars animate in the artwork’s colors without capturing the screen or audio."))
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Section {
-                SettingToggle(title: L("Codex activity"),
-                              detail: L("Shows work and approval requests from the optional Codex hooks."),
-                              isOn: $settings.codex)
-                SettingToggle(title: L("File shelf"),
-                              detail: L("Drag files onto the island and out again. Only references are kept until you quit."),
-                              isOn: $settings.fileShelf)
-                SettingToggle(title: L("Download progress"),
-                              detail: L("Files going to the Downloads folder, from apps that report their progress to macOS."),
-                              isOn: $settings.downloads)
-            } header: {
-                Text(L("Activities"))
-            }
-            Section {
-                SettingToggle(title: L("Now Playing from any app (experimental)"),
-                              detail: L("Reads Now Playing from any app through a private macOS interface (via a helper process). May stop working after a macOS update."),
+                SettingToggle(title: L("Now Playing from any app"),
+                              detail: L("Uses a private macOS interface and may stop working after a system update."),
                               isOn: $settings.anyApp)
             } header: {
                 Text(L("Experimental"))
@@ -245,22 +395,52 @@ struct SettingsView: View {
         .formStyle(.grouped)
     }
 
+    private var content: some View {
+        Form {
+            Section {
+                SettingToggle(title: L("Codex activity"),
+                              detail: L("Shows when Codex is working or has finished."),
+                              isOn: $settings.codex)
+                if settings.codex {
+                    SettingToggle(title: L("Codex approval alerts"),
+                                  detail: L("Enable only for manual approvals. Automatic reviews also trigger these alerts."),
+                                  isOn: $settings.codexPermissionAlerts)
+                }
+                SettingToggle(title: L("File shelf"),
+                              detail: L("Drag files between apps using the island."),
+                              isOn: $settings.fileShelf)
+                SettingToggle(title: L("Download progress"), detail: nil, isOn: $settings.downloads)
+            }
+            Section {
+                SettingToggle(title: L("Charging & low battery"), detail: nil, isOn: $settings.power)
+                SettingToggle(title: L("Volume changes"), detail: nil, isOn: $settings.volume)
+                SettingToggle(title: L("Audio devices"), detail: nil, isOn: $settings.devices)
+                #if ISLAND_PREVIEW
+                Button(L("Replay AirPods animation"), action: replayAirPods)
+                #endif
+            } header: {
+                Text(L("Alerts"))
+            }
+        }
+        .formStyle(.grouped)
+    }
+
     private var about: some View {
         Form {
             Section {
-                VStack(spacing: 8) {
-                    Image(nsImage: NSApp.applicationIconImage)
-                        .resizable().frame(width: 84, height: 84)
-                    Text("DynamicIsland").font(.title2.weight(.semibold))
-                    Text(String(format: L("Version %@"), UpdateChecker.currentVersion))
-                        .font(.callout).foregroundStyle(.secondary)
-                    Text(L("Turns the MacBook notch into an iPhone-style dynamic island. Documented system facilities only."))
-                        .font(.callout).foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
+                HStack(spacing: 14) {
+                    Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 56, height: 56)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("DynamicIsland").font(.headline).lineLimit(1)
+                        Text(String(format: L("Version %@"), UpdateChecker.currentVersion))
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
+                .padding(.vertical, 4)
+                SettingToggle(title: L("Check for updates automatically"),
+                              detail: L("Checks GitHub for a new version every 12 hours."),
+                              isOn: $settings.updateCheck)
+                Button(L("Check for updates…"), action: checkForUpdates)
             }
             Section {
                 Link(destination: URL(string: "https://github.com/\(UpdateChecker.repository)")!) {
@@ -275,29 +455,33 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .scrollDisabled(true)
     }
 }
 
 /// Owns the window so it can be opened again from the menu.
 final class SettingsWindowController {
     private var window: NSWindow?
-    private let navigation = SettingsNavigation()
+    private let windowState = SettingsWindowState()
     private var titleWatch: AnyCancellable?
 
-    func show(settings: Settings, checkForUpdates: @escaping () -> Void) {
+    func show(settings: Settings, checkForUpdates: @escaping () -> Void, replayAirPods: @escaping () -> Void) {
         if window == nil {
-            let host = NSHostingController(rootView: SettingsView(settings: settings, navigation: navigation,
-                                                                  checkForUpdates: checkForUpdates))
+            let host = NSHostingController(rootView: SettingsView(settings: settings, windowState: windowState,
+                                                                  checkForUpdates: checkForUpdates,
+                                                                  replayAirPods: replayAirPods))
             let window = NSWindow(contentViewController: host)
-            // The title bar names the page, like System Settings.
-            window.title = navigation.page.title
-            titleWatch = navigation.$page.sink { [weak window] page in window?.title = page.title }
-            window.styleMask = [.titled, .closable, .fullSizeContentView]
+            titleWatch = settings.$language.sink { [weak window] language in
+                window?.title = language.text("DynamicIsland Settings")
+            }
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
+            window.delegate = windowState
             window.toolbarStyle = .unified
+            window.setContentSize(NSSize(width: 704, height: 512))
             window.isReleasedWhenClosed = false
             window.center()
+            window.setFrameAutosaveName("DynamicIslandPreferences")
             self.window = window
         }
         NSApp.activate(ignoringOtherApps: true)

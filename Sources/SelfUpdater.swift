@@ -8,7 +8,7 @@ import CryptoKit
 ///
 /// The builds are self-signed (no Developer ID), so there is no signature chain to rely on: the trust comes from
 /// HTTPS to github.com, the repository's release, and the published checksum. macOS may ask for the
-/// Automation / Screen Recording permissions again after an update, because each build's ad-hoc signature differs.
+/// Automation / System Audio Recording permissions again after an update, because each build's ad-hoc signature differs.
 final class SelfUpdater: NSObject, URLSessionDownloadDelegate {
     enum Phase {
         case downloading(Double)

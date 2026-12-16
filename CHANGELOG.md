@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.6.0
+
+- Pick a player from the expanded island or leave it on **Automatic**. Switching from Spotify to a browser now updates the controls and the visualizer together.
+- See three dots while a video buffers, or expand the island to see a glint on the remaining timeline. Connecting AirPods shows a case animation and available battery readings.
+- Reach covered menu bar items by approaching from either side. The island moves out of the way and the activity bubble flows back into it.
+- Choose English, Russian or the system language in the new Settings window. Customize the size, hover behavior and activities on each display.
+- The visualizer uses an animation by default. On macOS 14.2 or later, choose **Settings → Music → Follow player audio** to get live levels from supported sites in Safari and Chrome. An optional audio fallback covers Music, Spotify and browsers. It can hear all tabs of the selected browser. [Setup and privacy](https://github.com/gdfaler/DynamicIsland/blob/v1.6.0/docs/guide.md#sound-visualizer)
+- Codex shows work and completion by default. Turn on **Codex approval alerts** for manual reviews.
+
 ## 1.5.0
 
 - Drag the timeline to seek in Music, Spotify and supported browsers. Pause and seek take priority over background checks.

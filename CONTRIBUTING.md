@@ -51,7 +51,7 @@ renders each island state to a PNG and quits.
 | Codex notifications | `CodexEvent.swift`, `CodexMonitor.swift`, [hook installer](scripts/codex-hooks.py) |
 | Updates and visual checks | `Updates.swift`, `SelfUpdater.swift`, `Snapshots.swift` |
 
-Music and Spotify expose playback state and controls through AppleScript. For supported browsers, the app reads the page’s Media Session metadata and media elements. The visualizer analyzes system audio from ScreenCaptureKit with vDSP and colors five frequency bands using the blurred cover.
+Music and Spotify expose playback state and controls through AppleScript. For supported browsers, the app reads the page’s Media Session metadata and media elements. The visualizer colors five bands from the blurred cover. `VisualizerRouter.swift` selects direct browser levels from [WebSpectrum.js](Resources/WebSpectrum.js), optional per-app audio from `SystemAudioTap.swift` or the built-in animation. The [Yandex Music extension](Extensions/YandexMusic) connects the player in Chrome.
 
 ## Principles
 

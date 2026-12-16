@@ -9,12 +9,20 @@
 import AppKit
 
 final class MediaRemoteSource: MediaSource {
-    let id = "system.mediaremote"
+    // One system session can represent different apps. Never pin the session itself.
+    static let prefix = "system.mediaremote:"
+    var id: String { Self.prefix + (sourceBundle ?? "") }
+    var canPin: Bool { sourceBundle != nil }
+
+    static func name(for bundle: String) -> String? {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) else { return nil }
+        return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+    }
     private(set) var displayName = "Now Playing"
     private(set) var icon: NSImage?
     let canSkip = true
     private(set) var track: Track?
-    private(set) var hint: String? { didSet { if hint != oldValue { onChange?() } } }
+    private(set) var hint: PlaybackHint? { didSet { if hint != oldValue { onChange?() } } }
     var onChange: (() -> Void)?
 
     private var process: Process?
@@ -41,7 +49,7 @@ final class MediaRemoteSource: MediaSource {
 
     func start() {
         guard process == nil, let bridge = Self.bridge else {
-            hint = Self.bridge == nil ? L("The experimental Now Playing bridge is missing from this build.") : nil
+            hint = Self.bridge == nil ? .missingBridge : nil
             return
         }
         let process = Process()
@@ -68,7 +76,7 @@ final class MediaRemoteSource: MediaSource {
                         if self?.enabled == true { self?.start() }
                     }
                 } else if self.enabled {
-                    self.hint = L("Now Playing from any app isn't available on this macOS version.")
+                    self.hint = .unavailable
                 }
             }
         }
@@ -77,7 +85,7 @@ final class MediaRemoteSource: MediaSource {
             self.process = process
             hint = nil
         } catch {
-            hint = L("Now Playing from any app isn't available on this macOS version.")
+            hint = .unavailable
         }
     }
 
@@ -103,13 +111,13 @@ final class MediaRemoteSource: MediaSource {
         }
     }
 
-    private func handle(_ line: Data) {
+    func handle(_ line: Data) {
         guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
         restarts = 0
         if object["none"] != nil { return update(nil) }
         guard let title = object["title"] as? String, !title.isEmpty else { return update(nil) }
 
-        if let bundle = object["bundle"] as? String { identify(bundle) }
+        identify(object["bundle"] as? String ?? "")
         if let encoded = object["art"] as? String, let data = Data(base64Encoded: encoded) {
             artwork = NSImage(data: data)
         } else if object["art"] == nil, track?.title != title {
@@ -123,18 +131,18 @@ final class MediaRemoteSource: MediaSource {
     /// The name and icon of the app that's playing. Browsers play audio from a helper process.
     private func identify(_ bundle: String) {
         let resolved = bundle.hasPrefix("com.apple.WebKit") ? "com.apple.Safari" : bundle
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: resolved) {
-            displayName = FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
-            icon = NSWorkspace.shared.icon(forFile: url.path)
-        } else {
-            displayName = "Now Playing"
-            icon = nil
-        }
-        sourceBundle = resolved
+        let next = resolved.isEmpty ? nil : resolved
+        guard sourceBundle != next else { return }
+        sourceBundle = next
+        artwork = nil
+        displayName = next.flatMap(Self.name(for:)) ?? "Now Playing"
+        icon = next.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
+            .map { NSWorkspace.shared.icon(forFile: $0.path) }
     }
     private var sourceBundle: String?
 
     private func update(_ new: Track?) {
+        if new == nil { artwork = nil }
         let same = new == track
         track = new
         if !same { onChange?() }
