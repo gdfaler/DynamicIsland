@@ -1,113 +1,16 @@
 import AppKit
 import Combine
 
-/// A brief alert: the island stretches sideways for a couple of seconds and shows it beside the notch.
-struct IslandAlert: Equatable {
-    enum Kind: Equatable {
-        case charging(percent: Int)
-        case lowBattery(percent: Int)
-        case volume(level: Double, muted: Bool)
-        case device(name: String, symbol: String)
-        case airPods(name: String, data: AirPods)
-        case timerDone
-        case update(version: String)
-        /// An update being installed: the download's percentage, or nil for the steps without one.
-        case updating(percent: Int?)
-        case downloaded(name: String)
-        case codexPermission, codexDone
-    }
-
-    var kind: Kind
-    var connectionStart: Date?
-
-    /// Same for events of one kind: volume updates in place instead of reappearing.
-    var slot: Int {
-        switch kind {
-        case .charging: return 0
-        case .lowBattery: return 1
-        case .volume: return 2
-        case .device, .airPods: return 3
-        case .timerDone: return 4
-        case .update: return 5
-        case .updating: return 6
-        case .downloaded: return 7
-        case .codexPermission: return 8
-        case .codexDone: return 9
-        }
-    }
-
-    /// Width of the "ear" — the part of the island beside the notch.
-    var earWidth: CGFloat {
-        switch kind {
-        case .charging: return 82
-        case .lowBattery: return 98
-        case .volume: return 84
-        case .device(let name, _): return Self.textEar(name)
-        case .airPods(let name, let data):
-            let cells = (data.left == nil ? 0 : 1) + (data.right == nil ? 0 : 1) + (data.chargingCase == nil ? 0 : 1)
-            let width: CGFloat = cells == 3 ? 169 : data.chargingCase != nil ? 145 : 126
-            return max(min(Self.textEar(name) + 39, 156), width)
-        case .downloaded(let name): return Self.textEar(name.isEmpty ? L("Downloaded") : name)
-        case .codexPermission, .codexDone: return 116
-        case .timerDone: return 76
-        case .update: return 96
-        case .updating: return 104
-        }
-    }
-
-    private static func textEar(_ text: String) -> CGFloat {
-        let font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
-        let width = (text as NSString).size(withAttributes: [.font: font]).width
-        return min(max(ceil(width), 30), 128) + 18
-    }
-
-    var duration: TimeInterval? {
-        switch kind {
-        case .volume: return 1.6
-        case .timerDone: return 6
-        case .update: return 9
-        case .updating: return nil
-        case .downloaded, .airPods: return 4
-        default: return 3
-        }
-    }
-}
-
-enum Presentation: Equatable {
-    case idle
-    case compact
-    case alert(IslandAlert)
-    case expanded
-    case fileDrop
-}
-
-struct IslandLayout: Equatable {
-    var width: CGFloat
-    var height: CGFloat
-    var bottomRadius: CGFloat
-    /// Concave transition at the top sides (0 = straight vertical walls).
-    var topFillet: CGFloat
-    var isExpanded: Bool
-
-    /// Inset only the approaching edge. Neither the camera gap nor the opposite
-    /// shoulder moves, even when one of the shoulders is fully retracted.
-    func menuInsets(_ reveal: MenuBarReveal, notchWidth: CGFloat) -> (width: CGFloat, offset: CGFloat) {
-        let shoulder = max(0, (width - notchWidth) / 2)
-        return (width - shoulder * (reveal.left + reveal.right), shoulder * (reveal.left - reveal.right) / 2)
-    }
-}
-
 /// What the island is showing right now and how big it is.
 final class IslandModel: ObservableObject {
-    static let expandedWidth: CGFloat = 420
-
-    let settings: Settings
-    let media: NowPlaying
+    let activities: IslandActivities
     let power: PowerMonitor
-    let timer: CountdownTimer
-    let downloads: DownloadMonitor
-    let codex: CodexMonitor
-    let shelf: FileShelf
+    var settings: Settings { activities.settings }
+    var media: NowPlaying { activities.media }
+    var timer: CountdownTimer { activities.timer }
+    var downloads: DownloadMonitor { activities.downloads }
+    var codex: CodexMonitor { activities.codex }
+    var shelf: FileShelf { activities.shelf }
     @Published private(set) var isFileTarget = false
     /// Sound level for the visualizer — capture turns on only while something is playing.
     let meter: AudioMeter
@@ -138,6 +41,20 @@ final class IslandModel: ObservableObject {
     var canvasWidth: CGFloat = 560
     /// Whether this display currently carries the island (per the "show on" mode).
     @Published private(set) var isShown = true
+    @Published private(set) var videoOnDisplay = false
+    func setVideoOnDisplay(_ value: Bool) {
+        if videoOnDisplay != value { videoOnDisplay = value }
+    }
+    var hiddenForVideo: Bool {
+        videoOnDisplay && settings.hideDuringVideo && settings.web && (profile.fullscreen ?? settings.showInFullscreen)
+            && !isHovering && !isExpanded && !isFileTarget && alert == nil
+    }
+
+    /// While hidden, only the narrow band above the camera can wake the island.
+    func revealsVideoControls(at point: CGPoint) -> Bool {
+        isShown && hiddenForVideo && (0...12).contains(point.y) && abs(point.x) <= notch.width * scale / 2 + 18
+    }
+
     @Published private(set) var isExpanded = false
     @Published private(set) var isHovering = false
     @Published private(set) var overBubble = false
@@ -146,7 +63,7 @@ final class IslandModel: ObservableObject {
     private var menuApproach = MenuBarApproach()
     private var swiping = false
     @Published private(set) var alert: IslandAlert?
-    private let choice = ActivityChoice.shared
+    let artworkHover = ArtworkHover()
     private var rest = HoverRest()
     private var pointer = CGPoint.zero
     private var didSwipe = false
@@ -156,32 +73,22 @@ final class IslandModel: ObservableObject {
     /// Opens the release page; set by the app. A tap on an "update available" alert calls it.
     var openUpdate: (() -> Void)?
 
-    private var subscriptions: Set<AnyCancellable> = []
+    private var contentWatch: AnyCancellable?
+    private var alertWatch: AnyCancellable?
     private var pendingExpansion: DispatchWorkItem?
     private var pendingCollapse: DispatchWorkItem?
     private var pendingDismissal: DispatchWorkItem?
 
-    init(settings: Settings, media: NowPlaying, power: PowerMonitor, timer: CountdownTimer, downloads: DownloadMonitor,
-         codex: CodexMonitor, meter: AudioMeter, shelf: FileShelf = FileShelf()) {
-        self.shelf = shelf
-        self.codex = codex
-        self.downloads = downloads
-        self.settings = settings
+    init(activities: IslandActivities, power: PowerMonitor, meter: AudioMeter, updates: UpdateChecker? = nil) {
+        self.activities = activities
         self.meter = meter
-        self.media = media
         self.power = power
-        self.timer = timer
-        // The island's size depends on both the activities — their changes redraw the whole island.
-        for source in [settings.objectWillChange, media.objectWillChange, power.objectWillChange, timer.objectWillChange,
-                       downloads.objectWillChange, codex.objectWillChange, shelf.objectWillChange,
-                       ActivityChoice.shared.objectWillChange] {
-            source.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
+        if let updates {
+            updates.$pending.map { $0?.version }.removeDuplicates().assign(to: &$pendingUpdate)
         }
-        // A choice made by tapping a bubble ends with the activity it was made for (checked after the change).
-        for source in [media.objectWillChange, timer.objectWillChange, downloads.objectWillChange, codex.objectWillChange, shelf.objectWillChange] {
-            source.sink { [weak self] _ in DispatchQueue.main.async { self?.expireChoice() } }.store(in: &subscriptions)
-        }
-        codex.$status.dropFirst().sink { [weak self] status in
+        observeContent()
+        // Alert lifetimes still matter during a hand-off to another screen.
+        alertWatch = codex.$status.dropFirst().sink { [weak self] status in
             guard let self else { return }
             switch self.alert?.kind {
             case .codexPermission where status?.needsPermission != true, .codexDone where status != nil:
@@ -189,12 +96,18 @@ final class IslandModel: ObservableObject {
                 self.alert = nil
             default: break
             }
-        }.store(in: &subscriptions)
+        }
     }
 
-    private func expireChoice() {
-        // Promotions are shared. A monitor hiding an activity must not unpin it on another.
-        choice.expire(live: allActivities)
+    private func observeContent() {
+        guard isShown else {
+            contentWatch = nil
+            return
+        }
+        contentWatch = Publishers.MergeMany([
+            settings.objectWillChange, media.objectWillChange, power.objectWillChange, timer.objectWillChange,
+            downloads.objectWillChange, codex.objectWillChange, shelf.objectWillChange, activities.objectWillChange
+        ]).sink { [weak self] in self?.objectWillChange.send() }
     }
 
     // MARK: - State
@@ -203,26 +116,8 @@ final class IslandModel: ObservableObject {
     var showsMusic: Bool { allows(.music) && media.track != nil }
     var musicIsLive: Bool { allows(.music) && media.isLive }
 
-    /// How far the island drops below the notch. 0 = flush with it (the straight top already removed the earlier
-    /// mismatch), so it blends with the notch at rest and doesn't cover windows in fullscreen.
-    static let drop: CGFloat = 0
-
-    private var allActivities: Set<Activity> {
-        var live: Set<Activity> = []
-        if media.isLive { live.insert(.music) }
-        if timer.isActive { live.insert(.timer) }
-        if downloads.state != nil { live.insert(.download) }
-        if codex.status != nil { live.insert(.codex) }
-        if settings.fileShelf && !shelf.files.isEmpty { live.insert(.shelf) }
-        return live
-    }
-
     private var arrangement: (primary: Activity?, secondary: Activity?) {
-        var slots = Activity.arrange(live: allActivities.subtracting(profile.hidden), promoted: choice.promoted)
-        if allows(.codex), codex.status?.needsPermission == true, slots.primary != .codex {
-            slots.secondary = .codex
-        }
-        return slots
+        activities.arrangement(hiding: profile.hidden)
     }
 
     /// What the collapsed island itself shows.
@@ -236,7 +131,7 @@ final class IslandModel: ObservableObject {
 
     func swapActivities() {
         guard let other = bubble else { return }
-        choice.promoted = other
+        activities.promoted = other
         rest.hold(at: pointer)
         pendingExpansion?.cancel()
         haptic(.levelChange)
@@ -252,7 +147,7 @@ final class IslandModel: ObservableObject {
 
     /// 0 = the island isn't drawn (not on this display, or resting invisibly on a virtual notch), 1 = fully there.
     var visibility: Double {
-        guard isShown else { return 0 }
+        guard isShown, !hiddenForVideo else { return 0 }
         if isVirtual, (profile.style ?? settings.virtualStyle) == .hidden, presentation == .idle, !isHovering { return 0 }
         return 1
     }
@@ -265,6 +160,8 @@ final class IslandModel: ObservableObject {
     func setShown(_ shown: Bool) {
         guard shown != isShown else { return }
         isShown = shown
+        // isShown itself refreshes the whole view from the latest shared state.
+        observeContent()
         if !shown {
             resetMenuAccess()
             swiping = false
@@ -280,7 +177,7 @@ final class IslandModel: ObservableObject {
 
     var canReceiveFiles: Bool {
         if case .updating = alert?.kind { return false }
-        return isShown && allows(.shelf) && settings.fileShelf
+        return isShown && !hiddenForVideo && allows(.shelf) && settings.fileShelf
     }
 
     /// Logical coordinates measured from the top center. Hover slop is not a drop target.
@@ -318,13 +215,46 @@ final class IslandModel: ObservableObject {
     }
 
     var showsCodexPanel: Bool { allows(.codex) && (alert?.kind == .codexDone || codex.status != nil) }
-    var showsDownloads: Bool { allows(.download) && downloads.state != nil }
+    var showsDownloads: Bool {
+        guard allows(.download) else { return false }
+        if case .downloaded = alert?.kind { return true }
+        return downloads.state != nil
+    }
 
     // A completion is briefly visible even if a different chat is still running.
     var codexPanelStatus: CodexStatus? { alert?.kind == .codexDone ? nil : codex.status }
 
+    // Looking at the timer in an open island doesn't rearrange the compact
+    // activities on this display or change the other displays' selection.
+    @Published private var expandedSelection: Activity?
+    private var timerTransitionUntil = Date.distantPast
+
+    var showsTimerDetail: Bool {
+        allows(.timer) && timer.isActive && (!showsMusic || (expandedSelection ?? primaryActivity) == .timer)
+    }
+
+    func selectExpanded(_ activity: Activity) {
+        guard isExpanded else { return }
+        switch activity {
+        case .timer where allows(.timer) && timer.isActive:
+            // Presets are below the new, shorter panel. Allow time to move up
+            // without capturing clicks in the vacated space.
+            timerTransitionUntil = Date().addingTimeInterval(1.25)
+        case .music where showsMusic:
+            timerTransitionUntil = .distantPast
+        default: return
+        }
+        expandedSelection = activity
+    }
+
+    var panelWidth: CGFloat {
+        let timerOnly = showsTimerDetail && !showsShelf && !showsDownloads && !showsCodexPanel && pendingUpdate == nil
+        return IslandLayout.panelWidth(timerOnly: timerOnly, isVirtual: isVirtual, notchWidth: notch.width)
+    }
+
     var expandedHeight: CGFloat {
-        notch.height + (showsMusic ? MusicPanel.height : ClockPanel.height)
+        let main = showsTimerDetail ? TimerDetail.height : (showsMusic ? MusicPanel.height : ClockPanel.height)
+        return notch.height + main
             + (allows(.timer) ? TimerPanel.height : 12)
             + (showsDownloads ? DownloadPanel.height : 0)
             + (showsCodexPanel ? CodexPanel.height : 0)
@@ -332,37 +262,18 @@ final class IslandModel: ObservableObject {
     }
 
     var layout: IslandLayout {
-        // Under the cursor the island grows slightly — like the press response on iPhone.
-        let lift: CGFloat = isHovering && !overBubble ? 1 : 0
-        let base = notch.height + Self.drop
+        let lifted = isHovering && !overBubble
         switch presentation {
         case .fileDrop:
-            // Keep the previous hit area inside the target when dragging onto an open panel or bubble.
-            let width = isExpanded ? Self.expandedWidth : max(Self.expandedWidth, notch.width + 2 * (alert?.earWidth ?? 0) + 24)
-            return IslandLayout(width: width, height: isExpanded ? expandedHeight : base + 56,
-                                bottomRadius: 22, topFillet: 7, isExpanded: isExpanded)
+            return .fileDrop(notch: notch, ear: alert?.earWidth ?? 0, expandedHeight: isExpanded ? expandedHeight : nil)
         case .expanded:
-            return IslandLayout(width: Self.expandedWidth, height: expandedHeight,
-                                bottomRadius: 26, topFillet: 7, isExpanded: true)
+            return .panel(width: panelWidth, height: expandedHeight)
         case .alert(let alert):
-            return IslandLayout(width: notch.width + 2 * alert.earWidth + 8 * lift, height: base + 3 * lift,
-                                bottomRadius: 13, topFillet: 3 * lift, isExpanded: false)
+            return .compact(notch: notch, ear: alert.earWidth, lifted: lifted)
         case .compact:
-            let ear: CGFloat
-            switch primaryActivity {
-            case .timer: ear = 54
-            case .download: ear = 50
-            case .shelf: ear = 42
-            case .codex: ear = 62
-            default: ear = 36
-            }
-            return IslandLayout(width: notch.width + 2 * ear + 8 * lift, height: base + 3 * lift,
-                                bottomRadius: 13, topFillet: 3 * lift, isExpanded: false)
+            return .compact(notch: notch, ear: (primaryActivity ?? .music).earWidth, lifted: lifted)
         case .idle:
-            // Keep the resting shape flush with the hardware even at a larger UI scale.
-            let restingHeight = isVirtual ? base : base / scale
-            return IslandLayout(width: notch.width + 16 * lift, height: restingHeight + 4 * lift,
-                                bottomRadius: 10, topFillet: 3 * lift, isExpanded: false)
+            return .resting(notch: notch, scale: scale, isVirtual: isVirtual, lifted: lifted)
         }
     }
 
@@ -375,7 +286,7 @@ final class IslandModel: ObservableObject {
         return MenuBarReveal(pointerX: x, edge: box.width * scale / 2, bubbleSpan: bubbleSpan * scale)
     }
 
-    private func resetMenuAccess() {
+    func resetMenuAccess() {
         menuApproach.reset()
         if exposesMenuBar { menuPointerX = nil }
     }
@@ -425,6 +336,7 @@ final class IslandModel: ObservableObject {
     }
 
     func pointerExited() {
+        artworkHover.update(nil)
         guard isHovering else { return }
         isHovering = false
         swiping = false
@@ -432,7 +344,8 @@ final class IslandModel: ObservableObject {
         rest.reset()
         pendingExpansion?.cancel()
         if isExpanded && !isFileTarget && !interacting {
-            schedule(&pendingCollapse, after: 0.35) { [weak self] in self?.collapse() }
+            let delay = showsTimerDetail ? max(0.35, timerTransitionUntil.timeIntervalSinceNow) : 0.35
+            schedule(&pendingCollapse, after: delay) { [weak self] in self?.collapse() }
         }
     }
 
@@ -475,18 +388,29 @@ final class IslandModel: ObservableObject {
         if !didSwipe { armExpansion() }
     }
 
+    private var coverRect: CGRect {
+        CGRect(x: -panelWidth / 2 + 20, y: notch.height + (showsShelf ? ShelfPanel.height : 0) + 8,
+               width: 56, height: 56)
+    }
+
+    func pointAtCover(_ point: CGPoint) {
+        guard isExpanded, showsMusic, !showsTimerDetail, !isFileTarget else {
+            if artworkHover.direction != nil { artworkHover.update(nil) }
+            return
+        }
+        artworkHover.update(CGPoint(x: point.x / scale, y: point.y / scale), in: coverRect)
+    }
+
     /// Sideways: the next or previous track, or swap the two activities when there's no track to skip.
     /// Down expands; up collapses, or dismisses an alert.
     /// The source label and its artwork switch players. Other areas retain track navigation.
     func isPlayerTarget(_ point: CGPoint) -> Bool {
         guard showsMusic, media.playerIDs.count > 1 else { return false }
-        let left = -layout.width / 2
         if !isExpanded {
             return presentation == .compact && primaryActivity == .music && point.x < -notch.width / 2
         }
-        let artTop = notch.height + (showsShelf ? ShelfPanel.height : 0) + 8
         return (point.y <= notch.height && point.x < -notch.width / 2)
-            || CGRect(x: left + 20, y: artTop, width: 56, height: 56).contains(point)
+            || (!showsTimerDetail && coverRect.contains(point))
     }
 
     func swipe(_ direction: SwipeDirection, overPlayer: Bool = false) {
@@ -506,7 +430,10 @@ final class IslandModel: ObservableObject {
             }
         case .left, .right:
             if case .alert = presentation { return }
-            if overPlayer {
+            if isExpanded, showsTimerDetail, showsMusic {
+                selectExpanded(.music)
+                haptic(.levelChange)
+            } else if overPlayer {
                 // A source may have closed since gestureBegan. Never turn a player swipe into a skip.
                 if showsMusic, media.cyclePlayer(forward: direction == .left) { haptic(.alignment) }
             } else if showsMusic, media.canSkip, isExpanded || primaryActivity == .music {
@@ -537,9 +464,36 @@ final class IslandModel: ObservableObject {
     }
 
     func collapse() {
+        artworkHover.update(nil)
         pendingCollapse?.cancel()
         interacting = false
         isExpanded = false
+        expandedSelection = nil
+        timerTransitionUntil = .distantPast
+    }
+
+    // MARK: - Feedback alongside the system indicators
+
+    @Published private(set) var powerFlash: Date?
+    @Published private var outputSilent = false
+    var mutedBars: Bool { settings.volume && outputSilent }
+    private var powerRelease: DispatchWorkItem?
+
+    func setOutputSilent(_ value: Bool) {
+        if value != outputSilent { outputSilent = value }
+    }
+
+    private var acceptsFeedback: Bool {
+        guard isShown, !exposesMenuBar, !isFileTarget else { return false }
+        if case .updating = alert?.kind { return false }
+        if case .alert = presentation { return false }
+        return true
+    }
+
+    func connectedToPower() {
+        guard acceptsFeedback else { return }
+        powerFlash = Date()
+        schedule(&powerRelease, after: ChargeGlint.duration) { [weak self] in self?.powerFlash = nil }
     }
 
     // MARK: - Alerts

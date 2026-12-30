@@ -2,6 +2,7 @@
 // Everything uses documented automation; the system asks for permission once.
 
 import AppKit
+import OSLog
 
 /// What the sources need to run AppleScript — a protocol so tests can stand in for the real applications.
 protocol ScriptRunning: AnyObject {
@@ -24,7 +25,14 @@ extension ScriptRunning {
 /// It works on a single dedicated thread with a live run loop: on a plain GCD queue the app's replies
 /// sometimes don't arrive and the call hangs (that was why the island froze on a command to the player).
 final class AppleScriptRunner: ScriptRunning {
+    private static let log = Logger(subsystem: "local.dynamicisland", category: "Playback")
     private var compiled: [String: NSAppleScript] = [:]
+
+    // AppleScript limits each Apple Event, not the entire scan. Do not wrap
+    // user commands: a timeout cannot tell us whether a button took effect.
+    static func boundedRead(_ source: String) -> String {
+        "with timeout of 2 seconds\n" + source + "\nend timeout"
+    }
 
     /// `code` is the AppleScript error number (nil if there's no error). −1743 = Automation not permitted.
     func run(_ source: String, cached: Bool, completion: @escaping (NSAppleEventDescriptor?, Int?) -> Void) {
@@ -38,11 +46,13 @@ final class AppleScriptRunner: ScriptRunning {
     private var lastControl: (source: String, script: NSAppleScript)?
     private func submit(_ source: String, kind: ScriptJobs.Kind,
                         completion: @escaping (NSAppleEventDescriptor?, Int?) -> Void) {
+        let queued = ProcessInfo.processInfo.systemUptime
         ScriptThread.shared.async(kind) { [weak self] in
             guard let self else { return }
+            let started = ProcessInfo.processInfo.systemUptime
             let script: NSAppleScript?
             if kind == .read {
-                script = self.compiled[source] ?? NSAppleScript(source: source)
+                script = self.compiled[source] ?? NSAppleScript(source: Self.boundedRead(source))
                 // A buffering probe includes its current window and tab indices.
                 if self.compiled.count >= 8, self.compiled[source] == nil { self.compiled.removeAll() }
                 self.compiled[source] = script
@@ -55,6 +65,13 @@ final class AppleScriptRunner: ScriptRunning {
             var error: NSDictionary?
             let result = script?.executeAndReturnError(&error)
             let code = error?[NSAppleScript.errorNumber] as? Int
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
+            let wait = started - queued
+            if wait + elapsed >= 0.25 {
+                // No scripts, tab addresses, track names or Apple Event payloads.
+                let operation = kind == .read ? "read" : kind == .control ? "control" : "seek"
+                Self.log.debug("\(operation, privacy: .public) queue_ms=\(Int(wait * 1000)) run_ms=\(Int(elapsed * 1000))")
+            }
             DispatchQueue.main.async { completion(error == nil ? result : nil, code) }
         }
     }
@@ -135,6 +152,8 @@ private final class ScriptThread: NSObject {
 /// A player with its own AppleScript interface: it posts a notification on track change and gives position and
 /// artwork on request.
 final class ScriptablePlayer: MediaSource {
+    let group = MediaGroup.local
+
     struct Kind {
         var bundleID: String
         var displayName: String
@@ -355,7 +374,7 @@ final class ScriptablePlayer: MediaSource {
     private func stateScript(verifyPlaying: Bool) -> String {
         let fields = "name of t, artist of t, album of t, duration of t, player position, (currentState is playing), (id of t as text)"
             + (kind.artworkIsURL ? ", artwork url of t" : "")
-        let script = """
+        return """
             if application id "\(kind.bundleID)" is not running then return {}
             tell application id "\(kind.bundleID)"
                 set currentState to player state
@@ -368,7 +387,6 @@ final class ScriptablePlayer: MediaSource {
                 return {}
             end tell
             """
-        return verifyPlaying ? "with timeout of 2 seconds\n" + script + "\nend timeout" : script
     }
 
     private var artworkScript: String {
@@ -435,6 +453,9 @@ enum Browser: CaseIterable {
 /// Reads "now playing" from browser tabs through the public JavaScript hook: what the page itself exposes in
 /// navigator.mediaSession, plus the state of <video>/<audio> tags. This is how YouTube and other audio are seen.
 final class BrowserSource: MediaSource {
+    let group = MediaGroup.web
+    let waitsForSeek = true
+
     let browser: Browser
     let id: String
     let displayName: String
@@ -469,10 +490,17 @@ final class BrowserSource: MediaSource {
     private var revision = 0
     private var pendingControl = false
     private var polling = false
+    private var readTimedOut = false
     private var refresh: DispatchWorkItem?
     private var skippedTrack: String?
     // A hint from AppleScript's own enumeration, never from page-provided text.
     private(set) var location: (window: Int, tab: Int)?
+
+    func webAddress(for key: String) -> WebPlayerAddress? {
+        guard let location, !key.isEmpty, Self.validKey(key) == key, track?.elementKey == key else { return nil }
+        return (browser, location.window, location.tab, key)
+    }
+
     private var timer: Timer?
     private var enabled = false
     private var pace: Pace = .idle
@@ -482,6 +510,10 @@ final class BrowserSource: MediaSource {
     private var lastAnalysisSetting: Bool?
     private var idlePolls = 0
     private var launchObserver: NSObjectProtocol?
+    private var spaceObserver: NSObjectProtocol?
+    private var spaceRefresh: DispatchWorkItem?
+    private var scanAfterPoll = false
+    private(set) var fullscreenVideo: FullscreenVideo?
 
     func setRunning(_ on: Bool) {
         guard on != enabled else { return }
@@ -499,11 +531,36 @@ final class BrowserSource: MediaSource {
                       app.bundleIdentifier == self.id else { return }
                 self.poll()
             }
+            spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.spaceRefresh?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, NSWorkspace.shared.frontmostApplication?.bundleIdentifier == self.id else { return }
+                    self.refreshVideoSpace()
+                }
+                self.spaceRefresh = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+            }
         }
         poll()
     }
 
+    /// Browser fullscreen on macOS moves to a new Space. Refresh across
+    /// tabs once, even if ordinary polling currently targets just one tab.
+    func refreshVideoSpace() {
+        guard enabled, pace != .blocked else { return }
+        scanAfterPoll = true
+        poll()
+    }
+
     func stop() {
+        if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
+        spaceObserver = nil
+        spaceRefresh?.cancel()
+        spaceRefresh = nil
+        scanAfterPoll = false
         if let launchObserver { NSWorkspace.shared.notificationCenter.removeObserver(launchObserver) }
         launchObserver = nil
         revision &+= 1
@@ -511,6 +568,7 @@ final class BrowserSource: MediaSource {
         refresh?.cancel()
         refresh = nil
         polling = false
+        readTimedOut = false
         location = nil
         skippedTrack = nil
         timer?.invalidate()
@@ -555,16 +613,31 @@ final class BrowserSource: MediaSource {
         let stable = WebSpectrum.enabled == true && WebSpectrum.supports(browser)
             && track?.isAdvancing == true && !needsPublish && !verifySeek
             && lastAnalysisSetting == WebSpectrum.enabled && Date().timeIntervalSince(lastDiscovery) < 7
-        let probe = verifySeek || stable || (track?.isBuffering == true && !needsPublish) ? location : nil
+        let otherVideo = fullscreenVideo != nil && track?.fullscreenVideo == nil
+        let targeted = verifySeek || stable || (track?.isBuffering == true && !needsPublish)
+        let probe = targeted && !otherVideo && !scanAfterPoll ? location : nil
+        scanAfterPoll = false
         if probe == nil {
             lastAnalysisSetting = WebSpectrum.enabled
             lastDiscovery = Date()
         }
         let script = probe.map { tabScript(window: $0.window, tab: $0.tab) } ?? queryScript
-        runner.run(script) { [weak self] result, _ in
+        runner.run(script) { [weak self] result, error in
             guard let self, self.enabled, self.revision == request else { return }
             self.polling = false
+            if self.scanAfterPoll { return self.poll() }
+            if error == -1712 {
+                // Stop using this tab immediately. Keep the last track for
+                // one ordinary poll, then allow a responsive player to win.
+                self.location = nil
+                if self.readTimedOut { self.update(nil) }
+                self.setPace(self.readTimedOut ? .idle : .playing)
+                self.readTimedOut = true
+                return
+            }
+            self.readTimedOut = false
             let best: Track?
+            var video: FullscreenVideo?
             if probe != nil {
                 guard let json = result?.stringValue, let tab = Self.parse(json),
                       tab.elementKey == self.track?.elementKey, !stable || tab.isPlaying else {
@@ -572,8 +645,9 @@ final class BrowserSource: MediaSource {
                     return self.poll()
                 }
                 best = tab
+                video = tab.fullscreenVideo
             } else {
-                best = self.pickTrack(from: result)
+                (best, video) = self.pickTrack(from: result)
             }
             defer {
                 // A web player can acknowledge Next before loading its new title.
@@ -584,10 +658,11 @@ final class BrowserSource: MediaSource {
                     }
                 }
             }
+            video?.browserID = self.id
             if let best {
                 self.hint = nil
                 self.jsConfirmed = true
-                self.update(self.needsPublish ? best : Self.merged(old: self.track, new: best))
+                self.update(self.needsPublish ? best : Self.merged(old: self.track, new: best), video: video)
                 if best.isBuffering && self.location != nil {
                     let waitingSince = self.track?.stamp ?? best.stamp
                     self.setPace(best.stamp.timeIntervalSince(waitingSince) >= 6 ? .longWait : .buffering)
@@ -610,9 +685,9 @@ final class BrowserSource: MediaSource {
         }
     }
 
-    private func pickTrack(from result: NSAppleEventDescriptor?) -> Track? {
+    private func pickTrack(from result: NSAppleEventDescriptor?) -> (Track?, FullscreenVideo?) {
         location = nil
-        guard let result, result.numberOfItems > 0 else { return nil }
+        guard let result, result.numberOfItems > 0 else { return (nil, nil) }
         var candidates: [Track] = []
         var positions: [String: (Int, Int)] = [:]
         for i in 1...result.numberOfItems {
@@ -627,7 +702,8 @@ final class BrowserSource: MediaSource {
         }
         let best = Self.choose(candidates, current: track?.elementKey ?? "")
         if let best { location = positions[best.elementKey] }
-        return best
+        // The fullscreen tab and the tab receiving transport commands may differ.
+        return (best, candidates.lazy.compactMap(\.fullscreenVideo).first)
     }
 
     /// One tab's reply (the JSON made by `readJS`).
@@ -643,6 +719,13 @@ final class BrowserSource: MediaSource {
         track.isBuffering = track.isPlaying && object["buffering"] as? Bool == true
         track.rate = min(max(object["rate"] as? Double ?? 1, 0), 16)
         track.elementKey = validKey(object["k"] as? String ?? "")
+        if object["full"] as? Bool == true {
+            var center: CGPoint?
+            if let x = object["cx"] as? Double, let y = object["cy"] as? Double, x.isFinite, y.isFinite {
+                center = CGPoint(x: x, y: y)
+            }
+            track.fullscreenVideo = FullscreenVideo(center: center)
+        }
         return track
     }
 
@@ -677,10 +760,11 @@ final class BrowserSource: MediaSource {
         return merged
     }
 
-    private func update(_ new: Track?) {
+    private func update(_ new: Track?, video: FullscreenVideo? = nil) {
         // After `merged`, an unchanged page gives an equal track: position alone doesn't notify.
-        let publish = new != track || needsPublish
+        let publish = new != track || needsPublish || video != fullscreenVideo
         needsPublish = false
+        fullscreenVideo = video
         track = new
         if publish { onChange?() }
     }
@@ -691,7 +775,9 @@ final class BrowserSource: MediaSource {
         let request = revision
         runner.run(probeScript) { [weak self] _, code in
             guard let self, self.enabled, self.revision == request, self.track == nil else { return }
-            if code == -1743 {
+            if code == -1712 {
+                self.setPace(.idle)
+            } else if code == -1743 {
                 self.hint = .automation(browser.name)
                 self.setPace(.blocked)      // access blocked — poll rarely
             } else if code != nil {
@@ -777,7 +863,18 @@ final class BrowserSource: MediaSource {
         + "if(v&&!v.__island)v.__island=Math.random().toString(36).slice(2,12);"
         + "var art='';if(md&&md.artwork&&md.artwork.length)art=md.artwork[md.artwork.length-1].src;"
         + "var t=md&&md.title?md.title:document.title;"
+        + "var f=document.fullscreenElement||document.webkitFullscreenElement;"
+        // YouTube can mark its own player fullscreen before WebKit updates
+        // the document API. Require the player itself to cover the viewport.
+        + "function fullVideo(e){if(e.tagName!=='VIDEO'||e.ended||e.webkitPresentationMode==='picture-in-picture')return false;"
+        + "if(e.webkitDisplayingFullscreen||e.webkitPresentationMode==='fullscreen'||f&&(f===e||f.contains?.(e)))return true;"
+        + "if(!['youtube.com','www.youtube.com','m.youtube.com'].includes(globalThis.location?.hostname))return false;"
+        + "var p=e.closest?.('.html5-video-player.ytp-fullscreen');if(!p)return false;"
+        + "var b=p.getBoundingClientRect();return innerWidth>0&&innerHeight>0&&b.width>=innerWidth*0.96&&b.height>=innerHeight*0.96;}"
+        + "var full=!document.hidden&&L.some(fullVideo);"
+        + "var box=full&&Number.isFinite(globalThis.screenX)&&Number.isFinite(globalThis.screenY)&&globalThis.outerWidth>0&&globalThis.outerHeight>0;"
         + "return JSON.stringify({t:t,a:md&&md.artist?md.artist:'',al:md&&md.album?md.album:'',"
+        + "full:full,cx:box?screenX+outerWidth/2:null,cy:box?screenY+outerHeight/2:null,"
         + "art:art,cur:cur,dur:dur,playing:playing,buffering:buffering,rate:v?v.playbackRate:1,k:v?v.__island:''});})()"
 
     /// Runs `action` on the tagged element `v`; returns '' in every tab that doesn't hold it.
@@ -829,6 +926,8 @@ final class BrowserSource: MediaSource {
                     try
                         \(WebSpectrum.discovery(browser, read: Self.readJS))
                         if r is not "" and r is not missing value then set end of out to {wi, ti, r as text}
+                    on error number errNum
+                        if errNum is -1712 then error number errNum
                     end try
                 end repeat
             end repeat

@@ -9,23 +9,59 @@ enum Activity: String, CaseIterable, Codable {
 
     /// iPhone-style split: one activity stays in the island, the next one detaches into a bubble beside it.
     /// `promoted` is the one the user brought to the front by tapping its bubble.
-    static func arrange(live: Set<Activity>, promoted: Activity?) -> (primary: Activity?, secondary: Activity?) {
+    static func arrange(live: Set<Activity>, promoted: Activity?, permission: Bool = false) -> (primary: Activity?, secondary: Activity?) {
         var order = allCases.filter(live.contains)
         if let promoted, let index = order.firstIndex(of: promoted) {
             order.insert(order.remove(at: index), at: 0)
         }
-        return (order.first, order.count > 1 ? order[1] : nil)
+        if permission, live.contains(.codex), order.first != .codex { return (order.first, .codex) }
+        return (order.first, order.dropFirst().first)
     }
 }
 
-/// The activity the user brought to the front. One for all displays, and only for as long as that activity lasts.
-final class ActivityChoice: ObservableObject {
-    static let shared = ActivityChoice()
+/// One owner for activity lifetimes across all displays. A local filter must
+/// never end another display's selection. Only membership changes affect it.
+final class IslandActivities: ObservableObject {
+    let settings: Settings
+    let media: NowPlaying
+    let timer: CountdownTimer
+    let downloads: DownloadMonitor
+    let codex: CodexMonitor
+    let shelf: FileShelf
 
     @Published var promoted: Activity?
+    private var live: Set<Activity> = []
+    private var subscriptions: Set<AnyCancellable> = []
 
-    func expire(live: Set<Activity>) {
-        if let promoted, !live.contains(promoted) { self.promoted = nil }
+    init(settings: Settings, media: NowPlaying, timer: CountdownTimer, downloads: DownloadMonitor,
+         codex: CodexMonitor, shelf: FileShelf = FileShelf()) {
+        self.settings = settings
+        self.media = media
+        self.timer = timer
+        self.downloads = downloads
+        self.codex = codex
+        self.shelf = shelf
+        track(.music, media.$isLive)
+        track(.timer, timer.$isActive)
+        track(.download, downloads.$state.map { $0 != nil })
+        track(.codex, codex.$status.map { $0 != nil })
+        track(.shelf, settings.$fileShelf.combineLatest(shelf.$files) { $0 && !$1.isEmpty })
+    }
+
+    private func track<P: Publisher>(_ activity: Activity, _ active: P) where P.Output == Bool, P.Failure == Never {
+        active.removeDuplicates().sink { [weak self] present in
+            guard let self else { return }
+            if present {
+                self.live.insert(activity)
+            } else {
+                self.live.remove(activity)
+                if self.promoted == activity { self.promoted = nil }
+            }
+        }.store(in: &subscriptions)
+    }
+
+    func arrangement(hiding hidden: Set<Activity>) -> (primary: Activity?, secondary: Activity?) {
+        Activity.arrange(live: live.subtracting(hidden), promoted: promoted, permission: codex.status?.needsPermission == true)
     }
 }
 

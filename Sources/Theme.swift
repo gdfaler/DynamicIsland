@@ -14,7 +14,8 @@ enum Motion {
     // Keep the response to a passing cursor shorter than the hover delay.
     static let hover = Animation.spring(response: 0.20, dampingFraction: 0.88)
     static let resize = Animation.spring(response: 0.32, dampingFraction: 0.88)
-    static let open = Animation.spring(response: 0.40, dampingFraction: 0.82)
+    static let open = Animation.spring(response: 0.47, dampingFraction: 0.90)
+    static let panel = Animation.spring(response: 0.46, dampingFraction: 0.94)
     static let close = Animation.spring(response: 0.31, dampingFraction: 0.94)
     static let presence = Animation.spring(response: 0.34, dampingFraction: 0.87)
 }
@@ -77,6 +78,13 @@ struct NotchShape: Shape {
 }
 
 extension AnyTransition {
+    static let activitySwap = AnyTransition.asymmetric(
+        insertion: .opacity.combined(with: .scale(scale: 0.96, anchor: .top))
+            .animation(.easeOut(duration: 0.29).delay(0.09)),
+        removal: .opacity.combined(with: .scale(scale: 0.95, anchor: .top))
+            .animation(.easeOut(duration: 0.16))
+    )
+
     // Let the previous row clear first. Keep text at its native scale throughout.
     static let islandContent = AnyTransition.asymmetric(
         insertion: .opacity.combined(with: .offset(y: -5))

@@ -163,6 +163,15 @@ final class IslandWindow {
             return
         }
         let point = CGPoint(x: location.x - panel.frame.midX, y: panel.frame.maxY - location.y)
+        if model.hiddenForVideo {
+            model.resetMenuAccess()
+            if buttonsDown || !model.revealsVideoControls(at: point) {
+                if !panel.ignoresMouseEvents { panel.ignoresMouseEvents = true }
+                return
+            }
+            model.pointerEntered()
+            watchHover()
+        }
         if model.routeToMenu(at: point, barHeight: menuBarHeight, buttonsDown: buttonsDown) {
             // Give the very first click to macOS, even while the island is animating.
             if !panel.ignoresMouseEvents { panel.ignoresMouseEvents = true }
@@ -181,7 +190,10 @@ final class IslandWindow {
                 model.pointerExited()
             }
         }
-        if inside { model.pointer(at: location, overBubble: overBubble) }
+        if inside {
+            model.pointer(at: location, overBubble: overBubble)
+            if model.isExpanded { model.pointAtCover(point) }
+        }
     }
 
     /// The island also resizes under a still cursor, with no mouse events then — while it's under the cursor
@@ -210,6 +222,9 @@ final class IslandController {
     private let menu: NSMenu
     private var windows: [CGDirectDisplayID: IslandWindow] = [:]
     private var monitors: [Any] = []
+    private var screenObserver: NSObjectProtocol?
+    private var focusObserver: NSObjectProtocol?
+    private var videos: [FullscreenVideo] = []
     private var installation: IslandAlert.Kind?
     private var swipe = SwipeRecognizer()
     private var swipingPlayer = false
@@ -218,7 +233,11 @@ final class IslandController {
     private var pendingFollow: (id: CGDirectDisplayID, work: DispatchWorkItem)?
 
     /// The window to show in snapshots: the one carrying the island.
-    var primary: IslandWindow? { windows.values.first { $0.model.isShown } ?? windows.values.first }
+    var primary: IslandWindow? {
+        // Screen order is stable when several islands can present a device alert.
+        let connected = NSScreen.screens.compactMap { windows[$0.displayID] }
+        return connected.first { $0.model.isShown } ?? connected.first
+    }
 
     init(settings: Settings, menu: NSMenu, makeModel: @escaping () -> IslandModel) {
         self.settings = settings
@@ -226,8 +245,16 @@ final class IslandController {
         self.makeModel = makeModel
 
         place()
-        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
-                                               object: nil, queue: .main) { [weak self] _ in self?.place() }
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.place() }
+
+        focusObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.videos.isEmpty else { return }
+            self.refreshVideo()
+        }
 
         let moves: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged]
         // While the app isn't active, mouse movements only reach the global monitor.
@@ -246,11 +273,36 @@ final class IslandController {
         }) { monitors.append(monitor) }
     }
 
-    func setPendingUpdate(_ version: String?) {
-        windows.values.forEach { $0.model.pendingUpdate = version }
+    deinit {
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+        if let focusObserver { NSWorkspace.shared.notificationCenter.removeObserver(focusObserver) }
+        monitors.forEach { NSEvent.removeMonitor($0) }
+        pendingFollow?.work.cancel()
+        windows.values.forEach { $0.close() }
+    }
+
+    func connectedToPower() {
+        guard installation == nil, settings.power else { return }
+        windows.values.forEach { $0.model.connectedToPower() }
+    }
+
+    func setOutputSilent(_ silent: Bool) {
+        windows.values.forEach { $0.model.setOutputSilent(silent) }
     }
 
     #if ISLAND_PREVIEW
+    func previewCharge() {
+        guard installation == nil else { return }
+        for window in windows.values where !window.model.isFileTarget {
+            let model = window.model
+            model.collapse()
+            // Let the context menu clear before replaying the compact gesture.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak model] in
+                model?.connectedToPower()
+            }
+        }
+    }
+
     func previewAirPods() {
         guard installation == nil else { return }
         for window in windows.values where !window.model.isFileTarget {
@@ -289,6 +341,24 @@ final class IslandController {
             window.place(on: screen)
         }
         refreshActive()
+        if !videos.isEmpty { refreshVideo() }
+    }
+
+    func setFullscreenVideos(_ next: [FullscreenVideo]) {
+        guard next != videos else { return }
+        videos = next
+        refreshVideo()
+    }
+
+    private func refreshVideo() {
+        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        for (id, window) in windows {
+            let covered = videos.contains { $0.covers(CGDisplayBounds(id), count: windows.count, foreground: front) }
+            if covered != window.model.videoOnDisplay {
+                window.model.setVideoOnDisplay(covered)
+                window.pointerMoved()
+            }
+        }
     }
 
     private func refreshActive() {

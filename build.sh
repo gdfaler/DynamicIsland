@@ -5,10 +5,15 @@ cd "$(dirname "$0")"
 
 APP="DynamicIsland.app"
 BUNDLE_ID="local.dynamicisland"
-VERSION="1.6.0"
+VERSION="1.7.0"
+BUILD="48"
 
-# If an old instance is running, close it.
-if pkill -x DynamicIsland 2>/dev/null; then sleep 1; fi
+# Never stop an installed copy or an unrelated preview when building locally.
+BINARY="$APP/Contents/MacOS/DynamicIsland"
+if [[ -f "$BINARY" ]] && /usr/sbin/lsof -a -d txt -t "$BINARY" >/dev/null 2>&1; then
+    echo "Quit the running copy at $PWD/$APP before rebuilding it." >&2
+    exit 1
+fi
 
 echo "→ Compiling…"
 rm -rf "$APP"
@@ -27,7 +32,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleName</key><string>DynamicIsland</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
-    <key>CFBundleVersion</key><string>36</string>
+    <key>CFBundleVersion</key><string>$BUILD</string>
     <key>CFBundleDevelopmentRegion</key><string>en</string>
     <key>CFBundleLocalizations</key><array><string>en</string><string>ru</string></array>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>

@@ -65,6 +65,7 @@ final class Settings: ObservableObject {
     @Published var downloads: Bool { didSet { defaults.set(downloads, forKey: "downloads") } }
     @Published var expandOnHover: Bool { didSet { defaults.set(expandOnHover, forKey: "expandOnHover") } }
     @Published var haptics: Bool { didSet { defaults.set(haptics, forKey: "haptics") } }
+    @Published var hideDuringVideo: Bool { didSet { defaults.set(hideDuringVideo, forKey: "hideDuringVideo") } }
     @Published var showInFullscreen: Bool { didSet { defaults.set(showInFullscreen, forKey: "showInFullscreen") } }
     @Published var displayMode: DisplayMode { didSet { defaults.set(displayMode.rawValue, forKey: "displayMode") } }
     /// UUID of the display the island is pinned to (`DisplayMode.pinned`).
@@ -91,7 +92,7 @@ final class Settings: ObservableObject {
             try? JSONDecoder().decode([String: DisplayProfile].self, from: $0)
         } ?? [:]
         defaults.register(defaults: [
-            "music": true, "web": true, "updateCheck": true, "power": true, "volume": true, "devices": true,
+            "hideDuringVideo": true, "music": true, "web": true, "updateCheck": true, "power": true, "volume": true, "devices": true,
             "downloads": true, "codex": true, "fileShelf": true,
             "expandOnHover": true, "haptics": true, "showInFullscreen": true, "menuBarIcon": true, "virtualIsland": true,
         ])
@@ -110,6 +111,7 @@ final class Settings: ObservableObject {
         downloads = defaults.bool(forKey: "downloads")
         expandOnHover = defaults.bool(forKey: "expandOnHover")
         haptics = defaults.bool(forKey: "haptics")
+        hideDuringVideo = defaults.bool(forKey: "hideDuringVideo")
         showInFullscreen = defaults.bool(forKey: "showInFullscreen")
         displayMode = DisplayMode(rawValue: defaults.string(forKey: "displayMode") ?? "") ?? .auto
         pinnedDisplay = defaults.string(forKey: "pinnedDisplay") ?? ""

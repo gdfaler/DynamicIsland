@@ -27,8 +27,13 @@ final class FakeSource: MediaSource {
     var seeks: [TimeInterval] = []
     init(_ id: String) { self.id = id }
     func set(_ new: Track?) { track = new; onChange?() }
-    func start() {}
-    func stop() {}
+    var group = MediaGroup.local
+    var canPin = true
+    var waitsForSeek = false
+    var running = false
+    var verifications = 0
+    func setRunning(_ on: Bool) { running = on }
+    func verifyPlayback() { verifications += 1 }
     func togglePlayPause() {}
     var skips = 0
     func next() { skips += 1 }
@@ -63,6 +68,61 @@ do {
     } else {
         check(false, "each new URL is fetched once")
     }
+}
+
+do {
+    let source = FakeSource("spotify")
+    var replies: [(NSImage?) -> Void] = []
+    let media = NowPlaying(sources: [source]) { _, reply in replies.append(reply) }
+    let a = song("A", art: "https://example.invalid/A")
+    source.set(a)
+    source.set(song("B", art: "https://example.invalid/B"))
+    source.set(a)
+    let current = NSImage(size: NSSize(width: 4, height: 4))
+    if replies.count == 3 {
+        replies[2](nil)
+        replies[2](current)
+        check(media.artwork === current, "Music can retry the current request after a nil result")
+        replies[1](nil)
+        check(media.artwork === current, "a late error for B is ignored")
+        replies[0](nil)
+        check(media.artwork === current, "an old A failure cannot clear the second A cover")
+        source.set(nil)
+        source.set(a)
+        if let latest = replies.last, replies.count == 4 {
+            replies[2](NSImage(size: NSSize(width: 7, height: 7)))
+            check(media.artwork == nil, "clearing playback invalidates a late same-key image")
+            latest(current)
+            check(media.artwork === current, "a new request still accepts the same URL")
+        } else { check(false, "restart fetches the artwork again") }
+    } else { check(false, "returning to A starts a distinct request") }
+}
+
+// MARK: - Routing follows source capabilities, including adapters unknown to the coordinator
+
+do {
+    let a = FakeSource("adapter-A"), b = FakeSource("adapter-B"), mirror = FakeSource("mirror")
+    a.canPin = false
+    a.waitsForSeek = true
+    b.group = .web
+    mirror.group = .system
+    let media = NowPlaying(sources: [a, b, mirror])
+    media.configure(localPlayers: true, web: false, anyApp: true)
+    check(a.running && !b.running && mirror.running, "source groups follow their own preference")
+    media.configure(localPlayers: true, web: true, anyApp: true)
+    a.set(song("A"))
+    mirror.set(song("A"))
+    check(media.playerIDs.isEmpty && !media.pinPlayer(a.id), "exclude mirrors and unpinnable adapters")
+    let before = a.verifications
+    b.set(song("B"))
+    check(media.activeName == a.id && a.verifications == before + 1, "verify the incumbent through the adapter")
+    media.seek(to: 72)
+    check(media.track?.isBuffering == true && a.seeks == [72], "an adapter can request seek confirmation")
+    check(media.pinPlayer(b.id), "a pinnable adapter can take over")
+    media.seek(to: 23)
+    check(media.track?.isBuffering == false && b.seeks == [23], "seek behaviour is independent of the player group")
+    mirror.set(song("unique session"))
+    check(media.pinPlayer(mirror.id) && !media.supportsLiveSeek, "system sessions seek only on release")
 }
 
 // MARK: - Spotify's quick track
@@ -143,6 +203,152 @@ do {
     moved.elapsed += 2
     moved.stamp = start.addingTimeInterval(3)
     check(BrowserSource.merged(old: paused, new: moved) == moved, "a small seek while paused is seen")
+}
+
+// MARK: - Fullscreen belongs to the active video, not to a maximised browser.
+
+do {
+    let p = page("[{tagName:'VIDEO',currentTime:4,paused:false,ended:false,duration:80,volume:1}]")
+    func probe(_ js: String) -> Track? {
+        p.evaluateScript(js)
+        return BrowserSource.parse(p.evaluateScript(BrowserSource.readJS).toString())
+    }
+    check(probe("var screenX=1000,screenY=-40,outerWidth=800,outerHeight=600")?.fullscreenVideo == nil,
+          "a normal browser window is never a fullscreen signal")
+    let video = probe("document.fullscreenElement={contains:e=>e===media[0]}")
+    check(video?.fullscreenVideo?.center == CGPoint(x: 1400, y: 260), "fullscreen ancestor sends window center")
+    check(probe("document.hidden=true")?.fullscreenVideo == nil, "background tabs cannot hide the island")
+    check(probe("document.hidden=false;document.fullscreenElement=null;media[0].webkitPresentationMode='fullscreen'")?.fullscreenVideo != nil,
+          "Safari native video fullscreen is recognised")
+    check(probe("media[0].tagName='AUDIO'")?.fullscreenVideo == nil, "music is not fullscreen video")
+    check(probe("""
+        var location={hostname:'www.youtube.com'},innerWidth=1440,innerHeight=900;
+        var playerBox={width:1440,height:900},isFull=true;
+        media[0].tagName='VIDEO'; media[0].webkitPresentationMode='inline';
+        media[0].closest=s=>isFull&&s==='.html5-video-player.ytp-fullscreen'?{getBoundingClientRect:()=>playerBox}:null
+        """)?.fullscreenVideo != nil, "YouTube fullscreen before WebKit publishes the Fullscreen API")
+    check(probe("playerBox.height=605")?.fullscreenVideo == nil, "theatre mode cannot cover the screen")
+    check(probe("playerBox.height=900; isFull=false")?.fullscreenVideo == nil, "a maximized browser is not enough")
+    check(probe("isFull=true; media[0].webkitPresentationMode='picture-in-picture'")?.fullscreenVideo == nil,
+          "picture in picture is excluded")
+    check(probe("media[0].webkitPresentationMode='inline';location.hostname='example.org'")?.fullscreenVideo == nil,
+          "the fallback is scoped to YouTube")
+    check(probe("location.hostname='www.youtube.com';media.push({tagName:'AUDIO',paused:false,duration:999,currentTime:30})")?.fullscreenVideo != nil,
+          "an independent video element can cover a tab playing audio")
+    let left = CGRect(x: 0,y: 0,width: 1000,height: 760), right = left.offsetBy(dx: 1000,dy: 0)
+    var full = FullscreenVideo(browserID: "browser", center: CGPoint(x: 1400, y: 260))
+    check(!full.covers(left, count: 2, foreground: "browser") && full.covers(right, count: 2, foreground: "browser"),
+          "only the display with video hides")
+    full.center = nil
+    check(!full.covers(right, count: 2, foreground: "browser") && !full.covers(left, count: 1, foreground: "editor"),
+          "unknown display or another active application leaves the island visible")
+    let suite = "fullscreen-" + UUID().uuidString
+    let prefs = UserDefaults(suiteName: suite)!
+    defer { prefs.removePersistentDomain(forName: suite) }
+    let settings = Settings(defaults: prefs)
+    settings.haptics = false
+    settings.web = true
+    let group = IslandActivities(settings: settings, media: NowPlaying(sources: []), timer: CountdownTimer(),
+                                  downloads: DownloadMonitor(), codex: CodexMonitor())
+    let m = IslandModel(activities: group, power: PowerMonitor(), meter: AudioMeter())
+    m.setVideoOnDisplay(true)
+    check(!m.canReceiveFiles, "hidden video overlay passes file drags through")
+    check(m.visibility == 0 && m.revealsVideoControls(at: CGPoint(x: 0,y: 4))
+          && !m.revealsVideoControls(at: CGPoint(x: 0,y: 25))
+          && !m.revealsVideoControls(at: CGPoint(x: 200,y: 3)), "wake only at the top center")
+    m.pointerEntered()
+    check(m.visibility == 1, "pointer restores video controls")
+    m.pointerExited()
+    check(m.visibility == 0, "leaving hides the compact island")
+    m.show(.timerDone)
+    check(m.visibility == 1, "alerts can interrupt video hiding")
+    m.swipe(.up)
+    check(m.visibility == 0, "closing an alert restores fullscreen hiding")
+    m.show(.downloaded(name: "test.pdf"))
+    check(m.showsDownloads && m.visibility == 1, "finished download keeps its row until the alert expires")
+    m.swipe(.up)
+    check(!m.showsDownloads && m.visibility == 0, "a completed download does not leave an empty row")
+    settings.hideDuringVideo = false
+    check(m.visibility == 1, "a user can leave fullscreen controls permanently visible")
+}
+
+do {
+    var cadence = SpectrumCadence()
+    check(cadence.fps(interactive: false, lowPower: false) == 30 &&
+          cadence.fps(interactive: true, lowPower: false) == 60 &&
+          cadence.fps(interactive: true, lowPower: true) == 30, "frame rate follows interaction and energy mode")
+    cadence.sample(movement: 0, now: 3)
+    cadence.sample(movement: 0, now: 3.7)
+    check(cadence.fps(interactive: true, lowPower: false) == 10, "static input coasts")
+    cadence.sample(movement: 0.05, now: 3.8)
+    check(!cadence.quiet, "one nontrivial change restores motion")
+    for rise in [true,false] {
+        let x = SpectrumCadence.response(rising: rise, elapsed: 1.0/60)
+        check(abs(1 - (1-x)*(1-x) - (rise ? 0.60 : 0.22)) < 0.0001, "stable attack and release at 60 Hz")
+    }
+}
+
+// MARK: - Interaction, completion feedback and a reversible first run
+
+do {
+    let hover = ArtworkHover()
+    let box = CGRect(x: 20, y: 40, width: 56, height: 56)
+    hover.update(CGPoint(x: 48, y: 68), in: box)
+    check(hover.direction == .zero, "cover lifts without tilt at the center")
+    hover.update(CGPoint(x: 34, y: 82), in: box)
+    check(hover.direction == CGPoint(x: -0.5, y: 0.5), "artwork follows both axes")
+    hover.update(CGPoint(x: 19, y: 82), in: box)
+    check(hover.direction == nil, "tilt resets outside the fixed hit area")
+
+    for step in 0...10 {
+        let amount = CGFloat(step) / 10
+        let points = (0...48).map { DownloadTick.point(CGFloat($0)/48, amount: amount) }
+        check(points.allSatisfy { (0...1).contains($0.x) && (0...1).contains($0.y) },
+              "download outline stays inside the slot")
+        if step == 10 {
+            check(points[0].x < points[18].x && points[18].x < points[48].x && points[18].y > points[0].y
+                  && points[48].y < points[0].y, "ring ends in a checkmark")
+        }
+    }
+    check((IslandAlert(kind: .timerDone).duration ?? 0) > 1.36, "alert outlives the complete rim sweep")
+}
+
+do {
+    let suite = "tour-" + UUID().uuidString
+    let prefs = UserDefaults(suiteName: suite)!
+    defer { prefs.removePersistentDomain(forName: suite) }
+    let settings = Settings(defaults: prefs)
+    let old = WelcomeChoices(settings)
+    check(!WelcomeChoices.prepare(settings, domain: ["updateLastCheck": Date()]) && old == WelcomeChoices(settings),
+          "upgrades retain their source preferences")
+    check(WelcomeChoices.prepare(settings, domain: ["NSWindow Frame": "old"]) && !settings.music &&
+          !settings.web && !settings.downloads && !settings.reactiveViz, "no prompts on a clean start")
+    check(!WelcomeChoices.prepare(settings, domain: prefs.persistentDomain(forName: suite) ?? [:]),
+          "skipping does not open the tour again")
+    let initial = WelcomeChoices(settings)
+    var draft = initial
+    draft.mode = .fallback
+    check(draft.availableMode == .animated, "no fallback when no player was selected")
+    draft.web = true
+    draft.mode = .direct
+    check(WelcomeChoices(settings) == initial, "exploring the tour changes nothing")
+    settings.captureIfNeeded = true
+    settings.downloads = true
+    draft.apply(to: settings, initial: initial)
+    check(settings.web && settings.reactiveViz && !settings.captureIfNeeded && settings.downloads,
+          "direct levels cannot inherit capture or overwrite an unrelated setting")
+    let direct = WelcomeChoices(settings)
+    draft.mode = .fallback
+    draft.apply(to: settings, initial: direct)
+    check(settings.reactiveViz && settings.captureIfNeeded, "fallback requires an explicit selection")
+    settings.web = false
+    let dormant = WelcomeChoices(settings)
+    draft = dormant
+    draft.mode = dormant.availableMode
+    draft.music = true
+    draft.apply(to: settings, initial: dormant)
+    check(settings.music && !settings.reactiveViz && !settings.captureIfNeeded,
+          "enabling the first source cannot silently re-enable an old capture choice")
 }
 
 // MARK: - Browser source: publishing and commands
@@ -330,6 +536,68 @@ final class DeferredScripts: ScriptRunning {
         list.insert(row, at: 1)
         reads[index](list, nil)
     }
+}
+
+// A browser Space transition is independent from the selected music source.
+do {
+    let previous = WebSpectrum.enabled
+    WebSpectrum.enabled = true
+    defer { WebSpectrum.enabled = previous }
+    let runner = DeferredScripts()
+    let browser = BrowserSource(.safari, runner: runner, isRunning: { true })
+    let music = FakeSource("local")
+    let player = NowPlaying(sources: [music, browser])
+    music.set(song("pinned"))
+    _ = player.pinPlayer(music.id)
+    browser.setRunning(true)
+    runner.answer(0, playing: true)
+    browser.poll()
+    check(runner.readScripts.last?.contains("tab 8 of window 2") == true, "steady playback uses targeted reads")
+    browser.refreshVideoSpace()
+    browser.refreshVideoSpace()
+    check(runner.reads.count == 2, "a Space transition does not stack scans")
+    runner.reads[1](.init(string: #"{"t":"test","k":"player7","playing":true,"cur":23}"#), nil)
+    check(runner.reads.count == 3 && runner.readScripts.last?.contains("repeat with w") == true,
+          "one full tab rescan follows a transition during a pending read")
+    let tabs = NSAppleEventDescriptor.list()
+    tabs.insert(.init(string: #"{"t":"test","k":"player7","playing":true,"cur":23}"#), at: 1)
+    tabs.insert(.init(string: #"{"t":"video","k":"vid9","playing":true,"cur":11,"full":true,"cx":700,"cy":300}"#), at: 2)
+    runner.reads.last?(tabs, nil)
+    check(browser.track?.elementKey == "player7" && player.track?.title == "pinned",
+          "a fullscreen video in another tab does not steal transport controls")
+    check(player.fullscreenVideos == [FullscreenVideo(browserID: Browser.safari.bundleID, center: CGPoint(x: 700,y: 300))],
+          "a foreground browser can hide an island even when the pinned source did not change")
+    browser.refreshVideoSpace()
+    runner.answer(runner.reads.count-1, playing: true)
+    check(player.fullscreenVideos.isEmpty, "leaving video restores the pinned source without waiting for a song change")
+    browser.setRunning(false)
+    let count = runner.reads.count
+    browser.refreshVideoSpace()
+    check(count == runner.reads.count, "disabled browser sources ignore Space notifications")
+}
+
+// A hung tab is not evidence that JavaScript or Automation was denied.
+do {
+    let runner = DeferredScripts()
+    let source = BrowserSource(.safari, runner: runner, isRunning: { true })
+    let media = NowPlaying(sources: [source])
+    source.setRunning(true)
+    runner.answer(0, playing: true)
+    check(media.webAddress?.tab == 8 && source.webAddress(for: "stale") == nil, "address belongs to the selected element")
+    source.poll()
+    runner.reads[1](nil, -1712)
+    check(source.hint == nil && source.track != nil && media.webAddress == nil && runner.reads.count == 2,
+          "one timeout invalidates the tab, without flashing a permission hint or queuing more reads")
+    source.poll()
+    runner.reads[2](nil, -1712)
+    check(media.track == nil && source.hint == nil, "repeated timeouts release an unresponsive browser")
+    source.poll()
+    runner.answer(3, playing: true, tab: 4)
+    check(media.webAddress?.tab == 4 && media.isLive, "a fresh scan restores the player")
+    source.setRunning(false)
+    let bounded = AppleScriptRunner.boundedRead("return 1")
+    check(bounded.contains("with timeout of 2 seconds") && bounded.hasSuffix("end timeout"),
+          "background Apple Events have a bounded reply time")
 }
 
 // MARK: - Buffering and seek confirmation
@@ -539,8 +807,9 @@ do {
 }
 
 do {
-    let model = IslandModel(settings: .shared, media: NowPlaying(sources: []), power: PowerMonitor(),
-                            timer: CountdownTimer(), downloads: DownloadMonitor(), codex: CodexMonitor(), meter: AudioMeter())
+    let model = IslandModel(activities: IslandActivities(settings: .shared, media: NowPlaying(sources: []),
+                            timer: CountdownTimer(), downloads: DownloadMonitor(), codex: CodexMonitor()),
+                            power: PowerMonitor(), meter: AudioMeter())
     model.show(Snapshots.airPodsSample)
     let first = model.alert?.connectionStart
     let final = AirPods(symbol: "airpodspro", left: 92, right: 85, chargingCase: 55, main: nil)
@@ -716,9 +985,9 @@ do {
     settings.fileShelf = true
     settings.expandOnHover = true
     let timer = CountdownTimer(), downloads = DownloadMonitor(), codex = CodexMonitor()
+    let activities = IslandActivities(settings: settings, media: media, timer: timer, downloads: downloads, codex: codex)
     func display(_ id: String) -> IslandModel {
-        let model = IslandModel(settings: settings, media: media, power: PowerMonitor(), timer: timer,
-                                downloads: downloads, codex: codex, meter: AudioMeter())
+        let model = IslandModel(activities: activities, power: PowerMonitor(), meter: AudioMeter())
         model.configureDisplay(id)
         return model
     }
@@ -761,12 +1030,12 @@ do {
           && !external.showsCodexPanel && !external.showsDownloads, "hidden activities stay out of panels and alerts")
     check(main.primaryActivity == .music && main.bubble == .codex && main.showsDownloads,
           "other display still shows urgent activity")
-    ActivityChoice.shared.promoted = .music
+    activities.promoted = .music
     external.pointerEntered()
     spin(0.34)
-    check(!external.isExpanded && ActivityChoice.shared.promoted == .music, "local hover and shared selection")
+    check(!external.isExpanded && activities.promoted == .music, "local hover and shared selection")
     external.pointerExited()
-    ActivityChoice.shared.promoted = nil
+    activities.promoted = nil
     timer.cancel()
     downloads.preview(nil)
     external.show(.timerDone)
@@ -818,12 +1087,133 @@ do {
     }
 }
 
-// MARK: - The installer script, with stand-ins for open, pgrep and codesign
+// MARK: - Update scheduling and displays (intercept every request locally)
+
+final class LocalRelease: URLProtocol {
+    static var receive: ((LocalRelease) -> Void)?
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() { DispatchQueue.main.async { Self.receive?(self) } }
+    override func stopLoading() {}
+    func reply(_ version: String = "9999") {
+        let ok = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: ok, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(#"{"tag_name":"v\#(version)","html_url":"https://example.org"}"#.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+do {
+    let suite = "update-test-" + UUID().uuidString
+    let prefs = UserDefaults(suiteName: suite)!
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [LocalRelease.self]
+    let session = URLSession(configuration: config)
+    defer {
+        session.invalidateAndCancel()
+        LocalRelease.receive = nil
+        prefs.removePersistentDomain(forName: suite)
+    }
+    let updates = UpdateChecker(defaults: prefs, session: session)
+    var requests = 0, alerts = 0, manual = 0
+    LocalRelease.receive = { _ in requests += 1 }
+    updates.onNewVersion = { _ in alerts += 1 }
+    func waitFor(_ condition: () -> Bool) {
+        for _ in 0..<100 where !condition() { spin(0.01) }
+    }
+    updates.start(after: 0.01)
+    updates.stop()
+    spin(0.05)
+    check(requests == 0, "turning off automatic updates cancels the first check")
+    updates.start(after: 0.01)
+    updates.start(after: 0.01)
+    waitFor { requests == 1 }
+    updates.stop()
+    LocalRelease.receive = { request in requests += 1; request.reply() }
+    updates.start(after: 0.01)
+    waitFor { alerts == 1 }
+    check(requests == 2 && alerts == 1, "restart discards a cancelled in-flight check and checks once")
+    let activities = IslandActivities(settings: Settings(defaults: prefs), media: NowPlaying(sources: []),
+                                      timer: CountdownTimer(), downloads: DownloadMonitor(), codex: CodexMonitor())
+    func display() -> IslandModel {
+        IslandModel(activities: activities, power: PowerMonitor(), meter: AudioMeter(), updates: updates)
+    }
+    let late = display()
+    check(late.pendingUpdate == "9999", "a newly connected display sees the existing update")
+    updates.acknowledge()
+    check(late.pendingUpdate == nil && display().pendingUpdate == nil, "acknowledgement applies to all displays")
+    updates.stop()
+    updates.start(after: 0.01)
+    spin(0.05)
+    check(requests == 2, "restarting automatic checks honours the last successful check")
+    updates.check(userInitiated: true) { result in
+        if case .success(.some) = result { manual += 1 }
+    }
+    updates.stop()
+    waitFor { manual == 1 }
+    check(requests == 3 && alerts == 2 && manual == 1, "manual checks work independently of the auto setting")
+
+    var held: [LocalRelease] = []
+    LocalRelease.receive = { held.append($0) }
+    func press() {
+        updates.check(userInitiated: true) { _ in manual += 1 }
+    }
+    press()
+    waitFor { held.count == 1 }
+    press()
+    held.first?.reply("10001")
+    waitFor { manual == 2 }
+    check(held.count == 1, "two clicks during a single manual check issue one request")
+    if held.count > 1 {
+        held[1].reply("10000")
+        waitFor { manual == 3 }
+    }
+    check(alerts == 3 && manual == 2 && updates.available?.version == "10001" &&
+          updates.pending?.version == "10001", "one user intent produces one announcement and one dialog")
+    let completed = manual
+    held.removeAll()
+    press()
+    waitFor { !held.isEmpty }
+    held.first?.reply("0")
+    waitFor { manual == completed + 1 }
+    check(manual == completed + 1 && updates.pending == nil && updates.available == nil,
+          "a later independent check can report no newer version")
+}
+
+// MARK: - Signing identity and migration from legacy ad-hoc builds
+
+do {
+    typealias Identity = SelfUpdater.SigningIdentity
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let old = root.appendingPathComponent("old.app"), new = root.appendingPathComponent("new.app")
+    let release = Identity.certificate(Data([1]))
+    func accepts(_ installed: Identity?, _ candidate: Identity?) -> Bool {
+        do {
+            try SelfUpdater.verifySigner(installed: old, update: new) { $0 == old ? installed : candidate }
+            return true
+        } catch { return false }
+    }
+    check(SelfUpdater.signingIdentity(of: old) == nil, "a missing bundle has unknown identity")
+    check(!accepts(nil, release) && !accepts(release, nil) && !accepts(.adHoc, nil),
+          "unknown signing metadata cannot authorize replacement")
+    check(accepts(release, release) && accepts(.adHoc, release), "same signer and legacy migration")
+    check(!accepts(release, .adHoc) && !accepts(release, .certificate(Data([2]))),
+          "a signed app refuses a downgrade or different signer")
+}
+
+// MARK: - The installer script, with stand-ins for open, lsof and codesign
 
 do {
     let files = FileManager.default
-    func install(opens: Bool = true, stays: Bool = true, copyable: Bool = true, quits: Bool = true)
-        -> (version: String, leftovers: [String], log: String, status: Int32) {
+    enum Scenario {
+        case success, openFailure, earlyExit, exitWithPreview, copyFailure, oldStillRunning
+        case changedVersion, lostProcess, lookupError, busy, previousBackup
+    }
+    func install(_ scenario: Scenario) -> (version: String, leftovers: [String], log: String, status: Int32) {
+        let otherCopy = scenario == .success || scenario == .exitWithPreview
+        let stays = scenario != .earlyExit && scenario != .exitWithPreview
+        let quits = scenario != .oldStillRunning
+        let reservations = [(Scenario.busy, "being-installed"), (.previousBackup, "replaced-by-update")]
         let root = files.temporaryDirectory.appendingPathComponent("island тест \(UUID().uuidString)")
         defer { try? files.removeItem(at: root) }
         let app = root.appendingPathComponent("Apps/DynamicIsland.app")
@@ -832,25 +1222,58 @@ do {
         let tools = root.appendingPathComponent("tools")
         for folder in [app, new, tools] { try! files.createDirectory(at: folder, withIntermediateDirectories: true) }
         try! "old".write(to: app.appendingPathComponent("version"), atomically: true, encoding: .utf8)
+        for (conflict, suffix) in reservations where scenario == conflict {
+            let folder = app.appendingPathExtension(suffix)
+            try! files.createDirectory(at: folder, withIntermediateDirectories: false)
+            try! "reserved".write(to: folder.appendingPathComponent("marker"), atomically: true, encoding: .utf8)
+        }
         try! "new".write(to: new.appendingPathComponent("version"), atomically: true, encoding: .utf8)
+        let executable = new.appendingPathComponent("Contents/MacOS/DynamicIsland")
+        try! files.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! "binary".write(to: executable, atomically: true, encoding: .utf8)
+        try! "version 2".write(to: new.appendingPathComponent("Contents/Info.plist"), atomically: true, encoding: .utf8)
         func tool(_ name: String, _ body: String) {
             let file = tools.appendingPathComponent(name)
             try! "#!/bin/sh\n\(body)\n".write(to: file, atomically: true, encoding: .utf8)
             try! files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
         }
-        // The "new app" is a sleep process; the stand-in pgrep reports it while it lives.
+        // The stand-in reports only the process holding the requested executable.
+        // A concurrent preview with the same name has its own PID and different path.
         let pidFile = root.appendingPathComponent("pid").path
         tool("open", """
             [ "$1" = -n ] && shift
             grep -q old "$1/version" && exit 0
-            [ \(opens ? 1 : 0) = 1 ] || exit 1
+            [ \(scenario == .openFailure ? 0 : 1) = 1 ] || exit 1
+            if [ \(otherCopy ? 1 : 0) = 1 ]; then
+                sleep 5 >/dev/null 2>&1 &
+                echo $! > "\(pidFile).other"
+            fi
             sleep \(stays ? "5" : "0.3") >/dev/null 2>&1 &
             echo $! > "\(pidFile)"
             """)
+        // Keep name-based lookup isolated as well, so a regression cannot touch a real process.
         tool("pgrep", """
+            for file in "\(pidFile).other" "\(pidFile)"; do
+                p=$(cat "$file" 2>/dev/null) && kill -0 "$p" 2>/dev/null && echo "$p"
+            done
+            """)
+        tool("lsof", """
+            for arg do last="$arg"; done
+            [ "$last" = "\(app.path)/Contents/MacOS/DynamicIsland" ] || exit 1
+            if [ \(scenario == .lookupError ? 1 : 0) = 1 ]; then echo "lookup failed" >&2; exit 1; fi
+            if [ \(scenario == .lostProcess ? 1 : 0) = 1 ]; then
+                [ ! -f "\(pidFile).checked" ] || exit 1
+                touch "\(pidFile).checked"
+            fi
             p=$(cat "\(pidFile)" 2>/dev/null) && kill -0 "$p" 2>/dev/null && echo "$p"
             """)
-        tool("codesign", "exit \(copyable ? 0 : 1)")
+        if scenario == .changedVersion {
+            tool("ditto", """
+                /usr/bin/ditto "$1" "$2" || exit 1
+                echo wrong > "$2/Contents/Info.plist"
+                """)
+        }
+        tool("codesign", "exit \(scenario == .copyFailure ? 1 : 0)")
         let script = root.appendingPathComponent("swap.sh")
         try! SelfUpdater.swapScript.write(to: script, atomically: true, encoding: .utf8)
         let old = Process()    // stands for the running app
@@ -867,17 +1290,39 @@ do {
                                "ISLAND_QUIT_TRIES": "3", "ISLAND_LAUNCH_TRIES": "2", "ISLAND_SETTLE": "1"]
         try! process.run()
         process.waitUntilExit()
+        if otherCopy {
+            let otherPID = (try? String(contentsOfFile: pidFile + ".other", encoding: .utf8)) ?? ""
+            check(Int32(otherPID.trimmingCharacters(in: .whitespacesAndNewlines)).map { kill($0, 0) == 0 } == true,
+                  "a concurrent preview stays alive during installation or rollback")
+        }
+        for (conflict, suffix) in reservations where scenario == conflict {
+            let marker = app.appendingPathExtension(suffix).appendingPathComponent("marker")
+            check((try? String(contentsOf: marker, encoding: .utf8)) == "reserved", "another installer's files survive")
+        }
+        if scenario == .lookupError || scenario == .lostProcess {
+            let backup = app.appendingPathExtension("replaced-by-update").appendingPathComponent("version")
+            check((try? String(contentsOf: backup, encoding: .utf8)) == "old", "unknown outcome preserves the old app")
+        }
         let version = (try? String(contentsOf: app.appendingPathComponent("version"), encoding: .utf8)) ?? "missing"
         let leftovers = (try! files.contentsOfDirectory(atPath: app.deletingLastPathComponent().path))
             .filter { $0 != "DynamicIsland.app" } + (files.fileExists(atPath: work.path) ? ["work"] : [])
         return (version, leftovers, (try? String(contentsOf: log, encoding: .utf8)) ?? "", process.terminationStatus)
     }
-    let good = install()
+    for conflict in [install(.busy), install(.previousBackup)] {
+        check(conflict.status == 1 && conflict.version == "old" && conflict.leftovers.count == 1,
+              "an active installation or existing backup stops replacement")
+    }
+    for unknown in [install(.lookupError), install(.lostProcess)] {
+        check(unknown.status == 1 && unknown.version == "new" && unknown.log.contains("unconfirmed") &&
+              unknown.leftovers == ["DynamicIsland.app.replaced-by-update"],
+              "failed observation leaves both versions intact and never reports success")
+    }
+    let good = install(.success)
     check(good.version == "new" && good.status == 0 && good.leftovers.isEmpty, "a good update replaces the app: \(good)")
-    for (name, result) in [("open fails", install(opens: false)), ("new one dies", install(stays: false)),
-                           ("copy is bad", install(copyable: false)), ("old one keeps running", install(quits: false))] {
+    for scenario in [Scenario.openFailure, .earlyExit, .exitWithPreview, .changedVersion, .copyFailure, .oldStillRunning] {
+        let result = install(scenario)
         check(result.version == "old" && result.status == 1 && result.leftovers.isEmpty && !result.log.isEmpty,
-              "\(name): the old version stays: \(result)")
+              "\(scenario): the old version stays: \(result)")
     }
 }
 
@@ -1291,12 +1736,57 @@ do {
 // MARK: - The bubble choice and hover
 
 do {
-    let choice = ActivityChoice()
-    choice.promoted = .timer
-    choice.expire(live: [.timer, .music])
-    check(choice.promoted == .timer, "a choice lasts while its activity does")
-    choice.expire(live: [.music])
-    check(choice.promoted == nil, "and ends with it")
+    let source = FakeSource("Music")
+    let media = NowPlaying(sources: [source])
+    let timer = CountdownTimer()
+    let shelf = FileShelf()
+    let activities = IslandActivities(settings: .shared, media: media, timer: timer, downloads: DownloadMonitor(),
+                                      codex: CodexMonitor(), shelf: shelf)
+    let primary = IslandModel(activities: activities, power: PowerMonitor(), meter: AudioMeter())
+    let other = IslandModel(activities: activities, power: PowerMonitor(), meter: AudioMeter())
+    other.setShown(false)
+    var visibleChanges = 0, hiddenChanges = 0
+    let watching = [primary.objectWillChange.sink { visibleChanges += 1 },
+                    other.objectWillChange.sink { hiddenChanges += 1 }]
+    defer { withExtendedLifetime(watching) {} }
+    source.set(song("A"))
+    timer.start(minutes: 1)
+    primary.swapActivities()
+    timer.add(minutes: 1)
+    check(activities.promoted == .timer && primary.primaryActivity == .timer, "ticks preserve a promoted timer")
+    check(visibleChanges > 0 && hiddenChanges == 0, "the hidden display skips content changes")
+    other.setShown(true)
+    check(other.primaryActivity == .timer && other.bubble == .music && other.timer.seconds == 120,
+          "redisplaying the island reads current activities without a new event")
+    hiddenChanges = 0
+    visibleChanges = 0
+    let image = NSImage(size: NSSize(width: 4, height: 4))
+    media.setArtwork(image)
+    check(visibleChanges == 1 && hiddenChanges == 1 && other.media.artwork === image,
+          "one coherent artwork update per visible model")
+    other.setShown(false)
+    primary.setShown(false)
+    timer.cancel()
+    check(activities.promoted == nil, "promotion expires even with all displays hidden")
+    let file = URL(fileURLWithPath: "/tmp/shelf")
+    _ = shelf.add([file])
+    primary.setShown(true)
+    primary.swapActivities()
+    check(activities.promoted == .shelf, "promote the shelf after restoring a display")
+    shelf.remove([file])
+    check(activities.promoted == nil, "ending a shared activity clears its promotion immediately")
+    for _ in 0..<4 { other.setShown(true); other.setShown(false) }
+    other.setShown(true)
+    hiddenChanges = 0
+    timer.add(minutes: 1)
+    media.setArtwork(nil)
+    check(hiddenChanges == 1, "repeated handoffs never stack content observers")
+    weak var detached: IslandModel?
+    do {
+        let display = IslandModel(activities: activities, power: PowerMonitor(), meter: AudioMeter())
+        detached = display
+    }
+    check(detached == nil, "shared subscriptions do not retain detached models")
 
     var rest = HoverRest()
     check(!rest.release(at: .zero), "nothing held, nothing to re-arm")
@@ -1353,9 +1843,10 @@ do {
     let prefs = Settings()
     let media = NowPlaying(sources: [])
     let timer = CountdownTimer()
+    let activities = IslandActivities(settings: prefs, media: media, timer: timer,
+                                      downloads: DownloadMonitor(), codex: CodexMonitor())
     func display() -> IslandModel {
-        IslandModel(settings: prefs, media: media, power: PowerMonitor(), timer: timer,
-                    downloads: DownloadMonitor(), codex: CodexMonitor(), meter: AudioMeter())
+        IslandModel(activities: activities, power: PowerMonitor(), meter: AudioMeter())
     }
     let local = display(), remote = display()
     local.notch = CGSize(width: 180, height: 32)
@@ -1501,19 +1992,21 @@ func published(_ kind: Any?, _ name: String, total: Int64 = 100) -> Progress {
 do {
     check(DownloadMonitor.displayName(URL(fileURLWithPath: "/d/a.zip.download")) == "a.zip", "Safari suffix")
     check(DownloadMonitor.displayName(URL(fileURLWithPath: "/d/Unconfirmed 7.crdownload")) == "", "placeholder name")
-    let monitor = DownloadMonitor()
+    var track: Progress.PublishingHandler!
+    let monitor = DownloadMonitor { track = $0; return {} }
+    monitor.setEnabled(true)
     var finished: [String] = []
     monitor.onFinish = { finished.append($0) }
-    check(monitor.track(published(Progress.FileOperationKind.copying, "c")) == nil, "copying is not a download")
-    check(monitor.track(published(nil, "n")) == nil, "no operation kind")
+    check(track(published(Progress.FileOperationKind.copying, "c")) == nil, "copying is not a download")
+    check(track(published(nil, "n")) == nil, "no operation kind")
     // From another process the kind arrives as a plain string.
     let first = published("NSProgressFileOperationKindDownloading", "one.zip.download")
-    let endFirst = monitor.track(first)
+    let endFirst = track(first)
     check(monitor.state == DownloadState(count: 1, percent: 0, name: "one.zip"), "a download appears")
     first.completedUnitCount = 50
     check(monitor.state?.percent == 50, "progress follows")
     let second = published(Progress.FileOperationKind.receiving, "two")
-    let endSecond = monitor.track(second)
+    let endSecond = track(second)
     check(monitor.state == DownloadState(count: 2, percent: 25, name: "two"), "two downloads average")
     endSecond?()
     check(finished.isEmpty, "withdrawn unfinished: no announcement")
@@ -1523,14 +2016,63 @@ do {
     endFirst?()
     check(finished.count == 1, "only once")
     let cancelled = published(Progress.FileOperationKind.downloading, "x")
-    let endCancelled = monitor.track(cancelled)
+    let endCancelled = track(cancelled)
     cancelled.completedUnitCount = 100
     cancelled.cancel()
     endCancelled?()
     check(finished.count == 1, "cancelled: no announcement")
-    let unknown = monitor.track(published(Progress.FileOperationKind.downloading, "u", total: -1))
+    let unknown = track(published(Progress.FileOperationKind.downloading, "u", total: -1))
     check(monitor.state != nil && monitor.state?.percent == nil, "unknown size has no percentage")
     unknown?()
+}
+
+do {
+    var publish: Progress.PublishingHandler!
+    var onRemoval: Progress.UnpublishingHandler?
+    let monitor = DownloadMonitor { handler in
+        publish = handler
+        return { onRemoval?() }
+    }
+    var finished: [String] = []
+    monitor.onFinish = { finished.append($0) }
+    for restart in [false, true] {
+        monitor.setEnabled(true)
+        let track = publish!
+        let file = published(Progress.FileOperationKind.downloading, "old")
+        let queued = DispatchSemaphore(value: 0)
+        let work = DispatchWorkItem {
+            let end = track(file)
+            DispatchQueue.main.async { file.completedUnitCount = 100; end?() }
+            queued.signal()
+        }
+        DispatchQueue.global().async(execute: work)
+        check(queued.wait(timeout: .now() + 2) == .success, "old registration queued")
+        monitor.setEnabled(false)
+        if restart { monitor.setEnabled(true) }
+        var drained = false
+        DispatchQueue.main.async { drained = true }
+        for _ in 0..<100 where !drained { spin(0.01) }
+        check(drained && monitor.state == nil && finished.isEmpty,
+              "old download and completion discarded, restart=\(restart)")
+        monitor.setEnabled(false)
+    }
+    monitor.setEnabled(true)
+    let removed = published(Progress.FileOperationKind.downloading, "withdrawn")
+    onRemoval = publish(removed)
+    removed.completedUnitCount = 100
+    monitor.setEnabled(false)
+    check(finished.isEmpty && monitor.state == nil, "unsubscribe cannot announce a completed item")
+    let stale = publish!
+    monitor.setEnabled(true)
+    let withdrawn = stale(removed)
+    check(monitor.state == nil, "the old callback cannot add a name to the new subscription")
+    withdrawn?()
+    let file = published(Progress.FileOperationKind.downloading, "new")
+    let end = publish(file)
+    file.completedUnitCount = 100
+    end?()
+    check(finished == ["new"] && monitor.state == nil, "a new subscription can finish once")
+    monitor.setEnabled(false)
 }
 
 // MARK: - Timer length for the ring
@@ -1678,9 +2220,9 @@ do {
     shelf.finishDrag(shelf.files, operation: .copy)
     check(shelf.current == nil && shelf.files.isEmpty, "dragging the stack out clears its references")
 
-    let model = IslandModel(settings: .shared, media: NowPlaying(), power: PowerMonitor(),
-                            timer: CountdownTimer(), downloads: DownloadMonitor(), codex: CodexMonitor(),
-                            meter: AudioMeter(), shelf: shelf)
+    let model = IslandModel(activities: IslandActivities(settings: .shared, media: NowPlaying(),
+                            timer: CountdownTimer(), downloads: DownloadMonitor(), codex: CodexMonitor(), shelf: shelf),
+                            power: PowerMonitor(), meter: AudioMeter())
     model.isVirtual = true
     model.notch = CGSize(width: 187, height: 27)
     model.scale = 1.4
@@ -1727,15 +2269,16 @@ do {
     shelf.remove([one,two])
     model.timer.cancel()
     spin(0.02)
-    check(model.presentation == .idle && ActivityChoice.shared.promoted == nil, "empty shelf releases the activity")
+    check(model.presentation == .idle && model.activities.promoted == nil, "empty shelf releases the activity")
 }
 
 // MARK: - Actual island model, including a hover already in flight
 
 do {
     let codex = CodexMonitor()
-    let model = IslandModel(settings: .shared, media: NowPlaying(), power: PowerMonitor(),
-                            timer: CountdownTimer(), downloads: DownloadMonitor(), codex: codex, meter: AudioMeter())
+    let model = IslandModel(activities: IslandActivities(settings: .shared, media: NowPlaying(),
+                            timer: CountdownTimer(), downloads: DownloadMonitor(), codex: codex),
+                            power: PowerMonitor(), meter: AudioMeter())
     codex.onFinish = { [weak model] in model?.show(.codexDone) }
     let height = model.expandedHeight
     codex.receive(CodexEvent(kind: .start, key: "one"))
@@ -1807,6 +2350,20 @@ do {
     context.evaluateScript(harness)
     let result = context.evaluateScript("testSafariSpectrum(() => " + reader + ")")
     check(result?.toString() == "ok", "Safari spectrum handoff: " + (context.exception?.toString() ?? "unexpected result"))
+}
+
+// Both player sizes share a fixed midline, including the transition to and from dots.
+for size in [CGSize(width: 20, height: 15), CGSize(width: 30, height: 20)] {
+    let view = EqualizerBarsView(frame: CGRect(origin: .zero, size: size))
+    view.needsLayout = true
+    view.layoutSubtreeIfNeeded()
+    for muted in [false, true, false] {
+        view.setMuted(muted, animated: false)
+        let bars = view.layer?.sublayers?.compactMap { $0.mask }.first?.sublayers ?? []
+        check(bars.count == AudioMeter.bandCount && bars.allSatisfy {
+            $0.anchorPoint.y == 0.5 && $0.frame.midY == size.height / 2
+        }, "bars grow symmetrically around the player midline")
+    }
 }
 
 do {
@@ -2016,6 +2573,123 @@ do {
     runner.reads[1](.init(string: #"{"t":"test","k":"player7","cur":1,"dur":120,"playing":false}"#), nil)
     check(runner.readScripts.count == 3 && runner.readScripts[2].contains("repeat with w"), "rescan immediately on pause or handoff")
     source.setRunning(false)
+}
+
+// MARK: - Island motion
+
+do {
+    let begin = CoverMotion(0), mid = CoverMotion(CoverMotion.duration / 2), end = CoverMotion(2)
+    check(begin.mix == 0 && begin.outgoingScale == 1 && begin.blur == 0, "the previous cover starts in focus")
+    check((0.4...0.6).contains(mid.mix) && mid.blur > 3 && mid.incomingScale == mid.outgoingScale,
+          "the covers overlap at maximum defocus")
+    check(end.mix == 1 && end.incomingScale == 1 && abs(end.blur) < 0.001, "the new cover settles sharply")
+    let wide = CGSize(width: 160, height: 90)
+    let fitted = end.bounds(from: nil, to: wide, side: 56)
+    check(begin.bounds(from: nil, to: wide, side: 56) == CGSize(width: 56, height: 56) &&
+          (32...55).contains(mid.bounds(from: nil, to: wide, side: 56).height) &&
+          abs(fitted.width - 56) < 0.0001 && abs(fitted.height - 31.5) < 0.0001,
+          "the cover crop interpolates continuously from a square to widescreen")
+}
+
+do {
+    let soft = OutputVolume(level: 0.2, muted: false)
+    let loud = OutputVolume(level: 0.75, muted: false)
+    let muted = OutputVolume(level: 0.75, muted: true)
+    let zero = OutputVolume(level: 0, muted: false)
+    check(!soft.silent && !loud.silent, "normal volume changes keep the same visual state")
+    check(zero.silent && muted.silent, "hardware mute and volume zero both collapse the bars")
+    for width: CGFloat in [70, 125.5, 210] {
+        let first = ChargeGlint.origin(halfWidth: width, progress: 0)
+        let last = ChargeGlint.origin(halfWidth: width, progress: 1)
+        check(first <= -(width * 0.88) && last >= width, "the light sweeps fully across each half")
+        var previous = first
+        for frame in 0...60 {
+            let x = ChargeGlint.origin(halfWidth: width, progress: Double(frame) / 60)
+            check(x >= previous, "the two reflections only move outwards")
+            previous = x
+        }
+    }
+}
+
+do {
+    let suite = "motion-check-" + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let settings = Settings(defaults: defaults)
+    settings.haptics = false
+    let source = FakeSource("player"), other = FakeSource("other")
+    let media = NowPlaying(sources: [source, other])
+    let timer = CountdownTimer()
+    let activities = IslandActivities(settings: settings, media: media, timer: timer,
+                                      downloads: DownloadMonitor(), codex: CodexMonitor())
+    let model = IslandModel(activities: activities, power: PowerMonitor(), meter: AudioMeter())
+    model.configureDisplay("test")
+    model.isVirtual = true
+    source.set(song("first"))
+    other.set(song("second", playing: false))
+    model.expand()
+    let music = model.layout
+    for scale in [CGFloat(1), CGFloat(1.5), CGFloat(2)] {
+        model.scale = scale
+        let point = CGPoint(x: (-music.width / 2 + 34) * scale, y: (model.notch.height + 50) * scale)
+        model.pointAtCover(point)
+        check(model.artworkHover.direction == CGPoint(x: -0.5, y: 0.5), "scaled panel forwards artwork coordinates")
+        model.pointerExited()
+        check(model.artworkHover.direction == nil, "exiting the panel releases the cover")
+    }
+    model.scale = 1
+    timer.start(minutes: 5)
+    model.selectExpanded(.timer)
+    check(model.showsTimerDetail && model.layout.height < music.height && model.layout.width == 333,
+          "the expanded timer adapts in both dimensions")
+    check(model.primaryActivity == .music && timer.isRunning, "panel choice leaves the compact activity alone")
+    let dial = CGPoint(x: -model.layout.width / 2 + 42, y: model.notch.height + 32)
+    check(!model.isPlayerTarget(dial), "the timer is not a hidden artwork swipe target")
+    model.swipe(.right)
+    check(!model.showsTimerDetail && model.layout == music && timer.isRunning && source.skips == 0,
+          "returning to music never skips or stops a timer")
+    model.selectExpanded(.timer)
+    model.isVirtual = false
+    model.notch.width = 201
+    check(model.layout.width >= model.notch.width + 168, "both shoulders clear the hardware cutout")
+    model.pendingUpdate = "2.0"
+    check(model.layout.width == IslandLayout.expandedWidth, "update chip keeps the full status strip")
+    model.pendingUpdate = nil
+    settings.setProfile(DisplayProfile(hidden: [.timer]), for: "test")
+    check(!model.showsTimerDetail && model.layout.width == music.width, "display filters hide the focused timer")
+    settings.setProfile(DisplayProfile(), for: "test")
+    timer.cancel()
+    check(!model.showsTimerDetail && model.layout.height == music.height, "cancel reveals the player")
+    model.collapse()
+    timer.start(minutes: 5)
+    let compact = model.layout
+    let bubble = model.bubble
+    model.connectedToPower()
+    check(model.powerFlash != nil && model.alert == nil && model.presentation == .compact &&
+          model.bubble == bubble && model.layout == compact, "the glint leaves the player and hit targets intact")
+    var changes = 0
+    let watch = model.objectWillChange.sink { changes += 1 }
+    for _ in 0..<20 { model.setOutputSilent(false) }
+    watch.cancel()
+    check(changes == 0, "normal volume keys do not redraw the island")
+    model.setOutputSilent(true)
+    check(model.mutedBars && model.layout == compact && model.primaryActivity == .music, "mute keeps music in place")
+    settings.volume = false
+    check(!model.mutedBars, "disabling mute feedback preserves the ordinary visualizer")
+    settings.volume = true
+    model.setOutputSilent(false)
+    check(!model.mutedBars && model.alert == nil, "unmuting resumes the same visualizer without a volume alert")
+    spin(ChargeGlint.duration + 0.1)
+    check(model.powerFlash == nil && model.layout == compact, "the charging glint expires")
+    model.show(.lowBattery(percent: 10))
+    model.connectedToPower()
+    model.setOutputSilent(true)
+    check(model.alert?.kind == .lowBattery(percent: 10) && model.powerFlash == nil && model.mutedBars,
+          "track silence without interfering with an active alert")
+    model.show(.updating(percent: 23))
+    model.connectedToPower()
+    check(model.alert?.kind == .updating(percent: 23) && model.powerFlash == nil, "preview cannot interrupt installation")
+    timer.cancel()
 }
 
 print(failures == 0 ? "All checks passed" : "\(failures) check(s) failed")

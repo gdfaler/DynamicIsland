@@ -16,6 +16,8 @@ struct IslandView: View {
         return offset.rounded() - offset
     }
 
+    @Namespace private var hero
+
     var body: some View {
         let layout = model.layout
         let visibility = model.visibility
@@ -43,7 +45,7 @@ struct IslandView: View {
         .animation(layout.isExpanded ? Motion.open : Motion.close, value: layout.isExpanded)
         .animation(Motion.hover, value: model.overBubble)
         .animation(Motion.hover, value: model.isHovering)
-        .animation(Motion.resize, value: layout)
+        .animation(layout.isExpanded ? Motion.panel : Motion.resize, value: layout)
         .animation(Motion.resize, value: model.bubble)
         .animation(Motion.resize, value: model.alert?.slot)
         .animation(Motion.resize, value: model.primaryActivity)
@@ -66,19 +68,28 @@ struct IslandView: View {
     private func island(_ layout: IslandLayout, reveal: MenuBarReveal) -> some View {
         let visible = layout.menuInsets(reveal, notchWidth: model.notch.width)
         let shape = NotchShape(bottomRadius: layout.bottomRadius, topFillet: layout.topFillet)
+        let flash = reduceMotion || !model.isShown || model.hiddenForVideo || model.exposesMenuBar || model.alert != nil || model.isFileTarget
+            ? nil : model.powerFlash
+        // Only the backing extends. The content, hit targets and menu buttons
+        // stay put. A real camera needs a few clear points directly below it.
+        let sweeping = !reduceMotion && model.isShown && model.alert?.kind == .timerDone && !model.isFileTarget
+        let clearance: CGFloat = flash != nil ? ChargeGlint.height : (sweeping ? 3 : 0)
+        let lift: CGFloat = !model.isVirtual && !layout.isExpanded ? clearance : 0
+        let flashY = layout.isExpanded ? model.notch.height
+            : layout.height + lift - ChargeGlint.height
         return ZStack(alignment: .top) {
             switch model.presentation {
             case .fileDrop:
                 ShelfDropPrompt(notchHeight: model.notch.height).transition(.islandContent)
             case .expanded:
-                ExpandedView(model: model).transition(.islandContent)
+                ExpandedView(model: model, hero: hero).transition(.islandContent)
             case .alert(let alert):
                 AlertRow(alert: alert, height: model.notch.height, visible: model.isShown,
                          reveal: reveal)
                     .id(alert.slot)
                     .transition(.islandContent)
             case .compact:
-                CompactRow(model: model, activity: model.primaryActivity, reveal: reveal)
+                CompactRow(model: model, activity: model.primaryActivity, hero: hero, reveal: reveal)
                     .id(model.primaryActivity)
                     .transition(.islandContent)
             case .idle:
@@ -91,6 +102,22 @@ struct IslandView: View {
             // One opaque backing and one exterior shadow. Neither shape casts onto the other.
             ZStack(alignment: .topTrailing) {
                 shape.fill(.black)
+                    .shadow(color: layout.isExpanded ? .black.opacity(0.4) : .clear, radius: 12, y: 6)
+                    .frame(height: layout.height + lift)
+                    .overlay(alignment: .top) {
+                        if sweeping {
+                            TimerSweep(shape: shape)
+                        } else if let flash {
+                            ChargeGlint()
+                                .id(flash)
+                                .offset(y: flashY)
+                                .frame(maxHeight: .infinity, alignment: .top)
+                                .clipShape(shape)
+                                .transition(.identity)
+                        }
+                    }
+                    .frame(height: layout.height, alignment: .top)
+                    .animation(.easeInOut(duration: lift > 0 ? 0.12 : 0.18), value: lift)
                 if model.bubble != nil {
                     BubbleSurface(progress: reveal.bubble, size: model.bubbleSize,
                                   corner: layout.bottomRadius, virtual: model.isVirtual)
@@ -105,7 +132,6 @@ struct IslandView: View {
             .shadow(color: model.isVirtual && !layout.isExpanded ? Self.ambient : .clear, radius: 2.7, y: 1)
             .allowsHitTesting(false)
         }
-        .shadow(color: .black.opacity(layout.isExpanded ? 0.4 : 0), radius: 12, y: 6)
         .contentShape(Rectangle())
         .onTapGesture { model.tapped() }
         .onLongPressGesture(minimumDuration: 0.4) { model.userExpand() }
@@ -257,18 +283,19 @@ struct BubbleView: View {
         case .codex:
             CodexGlyph(waiting: model.codex.status?.needsPermission == true, size: min(14, model.bubbleSize * 0.5))
         case .music:
-            if model.isShown, !covered, let start = model.media.bufferingStart {
+            if model.isShown, !model.hiddenForVideo, !covered, let start = model.media.bufferingStart {
                 BufferingDots(start: start, image: model.media.backdrop, color: model.media.accent)
                     .frame(width: 20, height: 15)
                     .scaleEffect(min(1, (model.bubbleSize - 6) / 20))
             } else {
-                ArtworkView(image: model.media.artwork, size: model.bubbleSize - 10)
+                ArtworkView(image: model.media.artwork)
+                    .frame(width: model.bubbleSize - 10, height: model.bubbleSize - 10)
             }
         case .timer:
             TimerRing(timer: model.timer)
                 .padding(3.5)
         case .download:
-            ProgressRing(fraction: model.downloads.state?.fraction, color: Palette.blue, paused: !model.isShown || covered)
+            ProgressRing(fraction: model.downloads.state?.fraction, color: Palette.blue, paused: !model.isShown || model.hiddenForVideo || covered)
                 .overlay(Image(systemName: "arrow.down").font(.system(size: 10, weight: .bold))
                     .foregroundStyle(Palette.blue))
                 .padding(3.5)
@@ -306,6 +333,7 @@ struct EarRow<Leading: View, Trailing: View>: View {
 struct CompactRow: View {
     @ObservedObject var model: IslandModel
     let activity: Activity?
+    let hero: Namespace.ID
     var reveal = MenuBarReveal()
 
     var body: some View {
@@ -317,15 +345,22 @@ struct CompactRow: View {
             case .codex:
                 Text("Codex").font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.mint)
             case .music:
-                ArtworkView(image: model.media.artwork, size: 20)
+                ArtworkView(image: model.media.artwork)
+                    .matchedGeometryEffect(id: "activitySymbol", in: hero)
+                    .frame(width: 20, height: 20)
             case .timer:
                 Image(systemName: "timer")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(Palette.orange)
+                    .matchedGeometryEffect(id: "activitySymbol", in: hero)
             case .download:
-                Image(systemName: "arrow.down.circle.fill")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Palette.blue)
+                if let fraction = model.downloads.state?.fraction {
+                    ProgressRing(fraction: fraction, color: Palette.blue).frame(width: 16, height: 16)
+                } else {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Palette.blue)
+                }
             case nil:
                 EmptyView()
             }
@@ -343,19 +378,20 @@ struct CompactRow: View {
                         if status.needsPermission {
                             CodexGlyph(waiting: true)
                         } else {
-                            ProgressRing(fraction: nil, color: .mint, paused: !model.isShown || reveal.right == 1)
+                            ProgressRing(fraction: nil, color: .mint, paused: !model.isShown || model.hiddenForVideo || reveal.right == 1)
                                 .frame(width: 14, height: 14)
                         }
                     }
                     .foregroundStyle(Color.mint)
                 }
             case .music:
-                if model.isShown, reveal.right < 1, let start = model.media.bufferingStart {
+                if model.isShown, !model.hiddenForVideo, reveal.right < 1, !model.mutedBars, let start = model.media.bufferingStart {
                     BufferingDots(start: start, image: model.media.backdrop, color: model.media.accent)
                         .frame(width: 20, height: 15)
                 } else {
                     EqualizerBars(meter: model.meter, color: model.media.accent, image: model.media.backdrop,
-                                  isPlaying: model.isShown && reveal.right < 1 && model.media.track?.isAdvancing == true)
+                                  isPlaying: model.isShown && !model.hiddenForVideo && reveal.right < 1 && model.media.track?.isAdvancing == true,
+                                  muted: model.mutedBars, interactive: model.isHovering)
                         .frame(width: 20, height: 15)
                 }
             case .timer:
@@ -367,7 +403,7 @@ struct CompactRow: View {
                         .monospacedDigit()
                         .foregroundStyle(Palette.blue)
                 } else {
-                    ProgressRing(fraction: nil, color: Palette.blue, paused: !model.isShown || reveal.right == 1)
+                    ProgressRing(fraction: nil, color: Palette.blue, paused: !model.isShown || model.hiddenForVideo || reveal.right == 1)
                         .frame(width: 14, height: 14)
                 }
             case nil:
@@ -377,7 +413,7 @@ struct CompactRow: View {
     }
 }
 
-/// A brief alert: charging, volume, a new audio device, or a finished timer.
+/// A brief alert for events such as a new audio device or a finished timer.
 struct AlertRow: View {
     var alert: IslandAlert
     var height: CGFloat
@@ -404,15 +440,8 @@ struct AlertRow: View {
         switch alert.kind {
         case .codexPermission, .codexDone:
             Text("Codex").foregroundStyle(Color.mint)
-        case .charging:
-            Text(L("Charging"))
         case .lowBattery:
             Text(L("Low battery"))
-        case .volume(let level, let muted):
-            Image(systemName: muted ? "speaker.slash.fill" : level < 0.34 ? "speaker.wave.1.fill"
-                    : level < 0.67 ? "speaker.wave.2.fill" : "speaker.wave.3.fill")
-                .font(.system(size: 13, weight: .semibold))
-                .frame(width: 22, alignment: .leading)
         case .airPods(let name, let data):
             HStack(spacing: 6) {
                 ConnectionGlyph(symbol: data.symbol, motion: motion)
@@ -435,10 +464,8 @@ struct AlertRow: View {
             Image(systemName: "arrow.triangle.2.circlepath")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Palette.green)
-        case .downloaded:
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Palette.blue)
+        case .downloaded(let name):
+            DownloadSuccess().id(name)
         }
     }
 
@@ -448,14 +475,8 @@ struct AlertRow: View {
             Text(L("Review request")).foregroundStyle(Palette.orange)
         case .codexDone:
             Label(L("Finished"), systemImage: "checkmark").foregroundStyle(Color.mint)
-        case .charging(let percent):
-            battery(percent, Palette.green)
         case .lowBattery(let percent):
             battery(percent, percent <= 10 ? Palette.red : Palette.orange)
-        case .volume(let level, let muted):
-            LevelBar(fraction: muted ? 0 : level)
-                .frame(width: 46)
-                .animation(.spring(response: 0.25, dampingFraction: 0.9), value: level)
         case .airPods(_, let data):
             AirPodsLevels(data: data, motion: motion)
                 .frame(width: alert.earWidth - 23, alignment: .trailing)

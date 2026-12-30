@@ -116,6 +116,7 @@ final class DotLayerView: NSView {
             loop.duration = 1.1
             loop.animations = [y, alpha]
             loop.repeatCount = .infinity
+            loop.preferredFrameRateRange = CAFrameRateRange(minimum: 20, maximum: 30, preferred: 30)
             loop.timeOffset = (max(0, -start.timeIntervalSinceNow) + 1.1 - Double(index) * 0.14)
                 .truncatingRemainder(dividingBy: 1.1)
             dot.add(loop, forKey: "pulse")

@@ -104,12 +104,13 @@ struct SettingToggle: View {
 }
 
 /// The artwork from the README, drawn in window-relative coordinates at any display scale.
-private struct SettingsWallpaper: View {
+struct SettingsWallpaper: View {
+    @Environment(\.controlActiveState) private var active
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let isVisible: Bool
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: reduceMotion || !isVisible)) { tick in
+        TimelineView(.animation(minimumInterval: active == .inactive ? 1.0 / 10 : 1.0 / 24, paused: reduceMotion || !isVisible)) { tick in
             waves(at: reduceMotion ? 0 : tick.date.timeIntervalSinceReferenceDate)
         }
         .allowsHitTesting(false)
@@ -170,7 +171,7 @@ private struct SettingsWallpaper: View {
     }
 }
 
-private struct SettingsPanel: ViewModifier {
+struct SettingsPanel: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
@@ -195,6 +196,7 @@ struct SettingsView: View {
     @ObservedObject var windowState: SettingsWindowState
     var checkForUpdates: () -> Void
     var replayAirPods: () -> Void
+    var showWelcome: () -> Void
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -280,6 +282,10 @@ struct SettingsView: View {
                 SettingToggle(title: L("Trackpad haptics"), detail: L("A light tap when the island opens or reacts."),
                               isOn: $settings.haptics)
                 SettingToggle(title: L("Show in fullscreen"), detail: nil, isOn: $settings.showInFullscreen)
+                SettingToggle(title: L("Hide during fullscreen video"),
+                              detail: L("Move the pointer to the top center to reveal the island in a browser."),
+                              isOn: $settings.hideDuringVideo)
+                    .disabled(!settings.web)
             } header: {
                 Text(L("Interaction"))
             }
@@ -413,7 +419,7 @@ struct SettingsView: View {
             }
             Section {
                 SettingToggle(title: L("Charging & low battery"), detail: nil, isOn: $settings.power)
-                SettingToggle(title: L("Volume changes"), detail: nil, isOn: $settings.volume)
+                SettingToggle(title: L("Show dots when muted"), detail: nil, isOn: $settings.volume)
                 SettingToggle(title: L("Audio devices"), detail: nil, isOn: $settings.devices)
                 #if ISLAND_PREVIEW
                 Button(L("Replay AirPods animation"), action: replayAirPods)
@@ -440,6 +446,7 @@ struct SettingsView: View {
                 SettingToggle(title: L("Check for updates automatically"),
                               detail: L("Checks GitHub for a new version every 12 hours."),
                               isOn: $settings.updateCheck)
+                Button(L("Quick tour"), action: showWelcome)
                 Button(L("Check for updates…"), action: checkForUpdates)
             }
             Section {
@@ -463,12 +470,36 @@ final class SettingsWindowController {
     private var window: NSWindow?
     private let windowState = SettingsWindowState()
     private var titleWatch: AnyCancellable?
+    private var welcome: NSWindow?
+    private let welcomeState = SettingsWindowState()
+
+    func showWelcome(settings: Settings) {
+        if welcome?.isVisible != true {
+            let tour = WelcomeView(settings: settings, windowState: welcomeState) { [weak self] in
+                self?.welcome?.close()
+            }
+            let window = NSWindow(contentViewController: NSHostingController(rootView: tour))
+            window.title = L("Quick tour")
+            window.styleMask = [.titled, .closable, .fullSizeContentView]
+            window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
+            window.delegate = welcomeState
+            window.isReleasedWhenClosed = false
+            window.center()
+            welcome = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        welcome?.makeKeyAndOrderFront(nil)
+    }
 
     func show(settings: Settings, checkForUpdates: @escaping () -> Void, replayAirPods: @escaping () -> Void) {
         if window == nil {
             let host = NSHostingController(rootView: SettingsView(settings: settings, windowState: windowState,
                                                                   checkForUpdates: checkForUpdates,
-                                                                  replayAirPods: replayAirPods))
+                                                                  replayAirPods: replayAirPods,
+                                                                  showWelcome: { [weak self] in
+                self?.showWelcome(settings: settings)
+            }))
             let window = NSWindow(contentViewController: host)
             titleWatch = settings.$language.sink { [weak window] language in
                 window?.title = language.text("DynamicIsland Settings")
