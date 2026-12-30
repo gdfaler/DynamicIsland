@@ -1,6 +1,6 @@
 # DynamicIsland
 
-**[Download for Mac](https://github.com/gdfaler/DynamicIsland/releases/latest)** · [Install](#install) · [Features](#features) · [Visualizer](docs/guide.md#sound-visualizer) · [Permissions](#permissions) · [Codex](#codex-activity) · [Help](#help)
+**[Download for Mac](https://github.com/gdfaler/DynamicIsland/releases/latest)** · [Install](#install) · [Features](#features) · [Visualizer](docs/guide.md#sound-visualizer) · [Permissions](#permissions) · [Codex](#codex-activity) · [Build](CONTRIBUTING.md#build-and-run) · [Help](#help)
 
 Play music, set a timer and switch audio outputs from the top of your Mac display. DynamicIsland fits around the MacBook camera and works on external displays too.
 
@@ -31,7 +31,7 @@ brew install --cask dynamicisland
 
 </details>
 
-Prefer to [build from source](CONTRIBUTING.md#build-and-run)? You only need the Command Line Tools.
+To [build from source](CONTRIBUTING.md#build-and-run), install Apple's Command Line Tools. The build closes a running copy of DynamicIsland and creates a local signing identity on first use.
 
 ## Features
 
@@ -58,8 +58,18 @@ Music, Spotify and browser controls use Automation. The visualizer starts with a
 
 ## Codex activity
 
-The optional [Codex integration](docs/guide.md#codex-activity) shows when a turn starts and finishes. Enable **Settings → Activities → Codex approval alerts** for manual reviews. Review and approve requests in Codex.
+The optional [Codex integration](docs/guide.md#codex-activity) shows when a turn starts or finishes. It needs a one-time [hook setup](docs/guide.md#codex-activity) from the source checkout. The relay forwards an event type and a hashed identifier. Prompts, commands and replies stay out of the notification.
+
+<p align="center">
+  <img src="assets/codex.png" width="510" alt="Codex activity below the music controls">
+</p>
+
+For manual reviews, enable **Settings → Activities → Codex approval alerts**. Review and approve requests in Codex itself.
 
 ## Help
+
+- **The wrong player responds.** Click the player name and select **Automatic** to clear a pinned source. [Player controls](docs/guide.md#player-and-timer)
+- **The bars move during silence.** The default visualizer is animated. Set up [live levels](docs/guide.md#sound-visualizer) for supported audio sources.
+- **The app cannot update in place.** Download the new disk image from [Releases](https://github.com/gdfaler/DynamicIsland/releases/latest) and follow the [installation steps](#install).
 
 [Report a bug](https://github.com/gdfaler/DynamicIsland/issues/new?template=bug_report.yml) · [Suggest a feature](https://github.com/gdfaler/DynamicIsland/issues/new?template=feature_request.yml) · [Report a vulnerability privately](SECURITY.md#reporting-a-vulnerability) · [Contribute](CONTRIBUTING.md)
