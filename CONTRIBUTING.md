@@ -23,7 +23,7 @@ cd DynamicIsland
 open DynamicIsland.app
 ```
 
-The build script closes any running DynamicIsland instance before rebuilding. It creates a persistent local signing certificate in the `dynamicisland-signing` keychain on the first build and reuses it for later builds. Local builds and published releases have different signing identities.
+Quit the copy in this checkout before rebuilding it. The build script leaves installed copies and other previews running. It creates a persistent local signing certificate in the `dynamicisland-signing` keychain on the first build and reuses it for later builds. Local builds and published releases have different signing identities.
 
 Quick type-check without building the app:
 
@@ -38,11 +38,13 @@ renders each island state to a PNG and quits.
 
 ## Project layout
 
+See the [component map and update decision](docs/architecture.md) for state ownership, asynchronous callbacks and recovery. The regression suite uses local release responses, synthetic file progress and disposable app directories. The updater tests substitute the launcher, process lookup and signature verifier. They never replace the installed app.
+
 | Area | Entry points in [Sources](Sources) |
 |---|---|
-| Menu, settings and localization | `App.swift`, `Settings.swift`, `SettingsWindow.swift`, `Localization.swift` |
+| Menu, settings and localization | `App.swift`, `Settings.swift`, `SettingsWindow.swift`, `Welcome.swift`, `Localization.swift` |
 | Windows, displays and cursor tracking | `IslandController.swift`, `Displays.swift` |
-| Activity selection, shape and gestures | `IslandModel.swift`, `Activities.swift`, `Theme.swift` |
+| Activity selection, shape and gestures | `IslandModel.swift`, `Activities.swift`, `IslandLayout.swift`, `IslandMotion.swift` |
 | Compact and expanded UI | `IslandView.swift`, `ExpandedView.swift`, `Components.swift` |
 | Playback and artwork | `NowPlaying.swift`, `Players.swift`, `Backdrop.swift` |
 | Optional player integration | `MediaRemoteSource.swift`, [C bridge](Bridge/mrbridge.c) |

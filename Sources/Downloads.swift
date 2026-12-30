@@ -26,30 +26,42 @@ final class DownloadMonitor: ObservableObject {
         var watch: NSKeyValueObservation
     }
 
-    private let folder: URL
     private var items: [Item] = []
-    private var subscriber: Any?
+    private let subscribe: (@escaping Progress.PublishingHandler) -> () -> Void
+    private var unsubscribe: (() -> Void)?
+    private var subscriptionID: UUID?
 
     init(folder: URL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]) {
-        self.folder = folder
+        subscribe = { handler in
+            let token = Progress.addSubscriber(forFileURL: folder, withPublishingHandler: handler)
+            return { Progress.removeSubscriber(token) }
+        }
     }
 
+    init(subscribe: @escaping (@escaping Progress.PublishingHandler) -> () -> Void) {
+        self.subscribe = subscribe
+    }
+
+    deinit { unsubscribe?() }
+
     func setEnabled(_ on: Bool) {
-        if on, subscriber == nil {
-            subscriber = Progress.addSubscriber(forFileURL: folder) { [weak self] progress in
-                self?.track(progress)
-            }
-        } else if !on, let token = subscriber {
-            Progress.removeSubscriber(token)
-            subscriber = nil
+        if on, subscriptionID == nil {
+            let id = UUID()
+            subscriptionID = id
+            unsubscribe = subscribe { [weak self] progress in self?.track(progress, subscription: id) }
+        } else if !on, let cancel = unsubscribe {
+            // Removing a subscriber may synchronously withdraw all its published progress objects.
+            subscriptionID = nil
+            unsubscribe = nil
             items = []
+            cancel()
             publish()
         }
     }
 
     /// Follows one published progress; the returned closure is called when it's withdrawn.
     /// Returns nil for anything that isn't a download.
-    func track(_ progress: Progress) -> (@Sendable () -> Void)? {
+    private func track(_ progress: Progress, subscription: UUID) -> Progress.UnpublishingHandler? {
         // A progress received from another process carries these only in `userInfo`.
         let raw = progress.userInfo[.fileOperationKindKey]
         let kind = (raw as? Progress.FileOperationKind) ?? (raw as? String).map { Progress.FileOperationKind($0) }
@@ -59,13 +71,15 @@ final class DownloadMonitor: ObservableObject {
         let watch = progress.observe(\.fractionCompleted) { [weak self] _, _ in
             Self.onMain { self?.publish() }
         }
-        Self.onMain {
+        Self.onMain { [weak self] in
+            guard let self, self.subscriptionID == subscription else { return }
             self.items.append(Item(id: id, progress: progress, name: name, watch: watch))
             self.publish()
         }
         return { @Sendable [weak self] in
             Self.onMain {
-                guard let self, let index = self.items.firstIndex(where: { $0.id == id }) else { return }
+                guard let self, self.subscriptionID == subscription,
+                      let index = self.items.firstIndex(where: { $0.id == id }) else { return }
                 let item = self.items.remove(at: index)
                 self.publish()
                 if !item.progress.isCancelled, item.progress.fractionCompleted >= 0.999 { self.onFinish?(item.name) }

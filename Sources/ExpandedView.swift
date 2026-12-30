@@ -3,6 +3,7 @@ import SwiftUI
 /// The expanded island: a status strip beside the notch, the player or clock below it, and the timer at the bottom.
 struct ExpandedView: View {
     @ObservedObject var model: IslandModel
+    let hero: Namespace.ID
 
     var body: some View {
         VStack(spacing: 0) {
@@ -11,21 +12,38 @@ struct ExpandedView: View {
                 ShelfPanel(shelf: model.shelf)
                     .transition(.islandContent)
             }
-            if model.showsMusic, let track = model.media.track {
-                MusicPanel(model: model, track: track)
+            if model.showsTimerDetail {
+                TimerDetail(model: model, hero: hero)
+                    .transition(.activitySwap)
+            } else if model.showsMusic, let track = model.media.track {
+                MusicPanel(model: model, track: track, hero: hero)
+                    .transition(.activitySwap)
             } else {
                 ClockPanel(hint: model.allows(.music) ? model.media.setupHint?.text : nil)
+                    .transition(.activitySwap)
             }
             if model.showsCodexPanel {
                 CodexPanel(status: model.codexPanelStatus)
             }
-            if model.showsDownloads, let download = model.downloads.state {
-                DownloadPanel(download: download)
+            if model.showsDownloads {
+                if let download = model.downloads.state {
+                    DownloadPanel(download: download)
+                        .transition(.islandContent)
+                } else if case .downloaded(let name) = model.alert?.kind {
+                    HStack(spacing: 8) {
+                        DownloadSuccess().id(name)
+                        Text(name.isEmpty ? L("Downloaded") : name)
+                            .lineLimit(1).truncationMode(.middle).font(.system(size: 12, weight: .medium))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: DownloadPanel.height)
+                    .transition(.opacity)
+                }
             }
-            if model.allows(.timer) { TimerPanel(timer: model.timer) }
+            if model.allows(.timer) { TimerPanel(model: model) }
         }
         .padding(.horizontal, 20)
-        .frame(width: IslandModel.expandedWidth, height: model.expandedHeight, alignment: .top)
+        .frame(width: model.panelWidth, height: model.expandedHeight, alignment: .top)
     }
 }
 
@@ -55,7 +73,7 @@ struct StatusStrip: View {
                     .layoutPriority(1)
                 }
             }
-            .frame(maxWidth: (IslandModel.expandedWidth - model.notch.width) / 2 - 20, alignment: .leading)
+            .frame(maxWidth: (model.panelWidth - model.notch.width) / 2 - 20, alignment: .leading)
             Spacer(minLength: 0)
             HStack(spacing: 5) {
                 OutputPicker(model: model).frame(width: 24, height: min(24, model.notch.height))
@@ -66,7 +84,7 @@ struct StatusStrip: View {
                     }
                 }
             }
-            .frame(maxWidth: (IslandModel.expandedWidth - model.notch.width) / 2 - 20, alignment: .trailing)
+            .frame(maxWidth: (model.panelWidth - model.notch.width) / 2 - 20, alignment: .trailing)
         }
         .font(.system(size: 12, weight: .medium))
         .foregroundStyle(Palette.secondary)
@@ -97,24 +115,31 @@ struct MusicPanel: View {
     @ObservedObject var model: IslandModel
     private var media: NowPlaying { model.media }
     var track: Track
+    let hero: Namespace.ID
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Button { media.openPlayer() } label: { ArtworkView(image: media.artwork, size: 56) }
+                Button { media.openPlayer() } label: {
+                    TiltingArtwork(image: media.artwork, side: 56, hover: model.artworkHover)
+                        .matchedGeometryEffect(id: "activitySymbol", in: hero)
+                        .frame(width: 56, height: 56)
+                }
                     .buttonStyle(IslandButtonStyle())
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(track.title)
+                    FocusCaption(text: track.title)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.white)
-                    Text(track.artist.isEmpty ? track.album : track.artist)
+                    FocusCaption(text: track.artist.isEmpty ? track.album : track.artist, delay: 0.12)
                         .font(.system(size: 12.5))
                         .foregroundStyle(Palette.secondary)
                 }
                 .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 Spacer(minLength: 8)
                 EqualizerBars(meter: model.meter, color: media.accent, image: media.backdrop,
-                              isPlaying: model.isShown && track.isAdvancing)
+                              isPlaying: model.isShown && track.isAdvancing, muted: model.mutedBars,
+                              interactive: model.isHovering)
                     .frame(width: 30, height: 20)
             }
             .padding(.top, 8)
@@ -203,14 +228,19 @@ struct ProgressRow: View {
                                paused: !moving && (!track.isAdvancing || dragging))) { context in
             let position = scrub.position ?? track.position(at: max(track.stamp, context.date))
             HStack(spacing: 8) {
-                Text(fmtClock(position)).frame(width: 40, alignment: .leading)
+                Text(fmtClock(position))
+                    .scaleEffect(dragging && !reduceMotion ? 1.18 : 1, anchor: .leading)
+                    .animation(.easeOut(duration: 0.16), value: dragging)
+                    .frame(minWidth: 40, alignment: .leading)
                 scrubber(position, shimmer: loading.map { moving ? context.date.timeIntervalSince($0) : 0.5 })
                 Text(track.duration > 0 ? "−" + fmtClock(track.duration - position) : "")
-                    .frame(width: 44, alignment: .trailing)
+                    .scaleEffect(dragging && !reduceMotion ? 1.12 : 1, anchor: .trailing)
+                    .animation(.easeOut(duration: 0.16), value: dragging)
+                    .frame(minWidth: 44, alignment: .trailing)
             }
             .font(.system(size: 11, weight: .medium))
             .monospacedDigit()
-            .foregroundStyle(Palette.secondary)
+            .foregroundStyle(dragging ? Color.white : Palette.secondary)
         }
         .frame(height: 16)
         .onChange(of: dragging) { _, active in
@@ -227,7 +257,10 @@ struct ProgressRow: View {
     private func scrubber(_ position: TimeInterval, shimmer: TimeInterval?) -> some View {
         GeometryReader { geometry in
             let fraction = track.duration > 0 ? position / track.duration : 0
-            LevelBar(fraction: fraction, height: dragging ? 8 : 5)
+            LevelBar(fraction: fraction, height: 5)
+                .transaction { $0.animation = nil }
+                .scaleEffect(x: 1, y: dragging ? 1.7 : 1)
+                .animation(reduceMotion ? nil : .spring(response: 0.21, dampingFraction: 0.86), value: dragging)
                 .overlay {
                     if let shimmer {
                         BufferingGlint(fraction: fraction, elapsed: shimmer)
@@ -236,13 +269,13 @@ struct ProgressRow: View {
                 }
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
-                .transaction { $0.animation = nil }
                 .gesture(DragGesture(minimumDistance: 0)
                     .updating($dragging) { _, state, _ in state = true }
                     .onChanged { drag in
                         guard track.duration > 0, geometry.size.width > 0 else { return }
                         model.beginInteraction()
-                        scrub.move(to: drag.location.x / geometry.size.width, in: model.media, final: false)
+                        let fraction = drag.location.x / geometry.size.width
+                        scrub.move(to: fraction, in: model.media, final: false)
                     }
                     .onEnded { drag in
                         if geometry.size.width > 0 {
@@ -305,9 +338,13 @@ struct DownloadPanel: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: "arrow.down.circle.fill")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Palette.blue)
+            if let fraction = download.fraction {
+                ProgressRing(fraction: fraction, color: Palette.blue).frame(width: 16, height: 16)
+            } else {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Palette.blue)
+            }
             Text(download.count > 1 ? String(format: L("Downloads: %d"), download.count)
                     : download.name.isEmpty ? L("Downloading") : download.name)
                 .foregroundStyle(.white)
@@ -332,9 +369,25 @@ struct TimerPanel: View {
     static let height: CGFloat = 48
     private static let presets = [1, 5, 10, 15, 25, 45]
 
-    @ObservedObject var timer: CountdownTimer
+    @ObservedObject var model: IslandModel
+    private var timer: CountdownTimer { model.timer }
 
     var body: some View {
+        if model.showsTimerDetail {
+            HStack(spacing: 7) {
+                chip(L("+1 min"), width: nil) { timer.add(minutes: 1) }
+                chip(symbol: timer.isRunning ? "pause.fill" : "play.fill") { timer.togglePause() }
+                chip(symbol: "xmark") { timer.cancel() }
+            }
+            .frame(height: Self.height)
+            .transition(.activitySwap)
+        } else {
+            regular
+                .transition(.activitySwap)
+        }
+    }
+
+    private var regular: some View {
         VStack(spacing: 0) {
             Rectangle().fill(Color.white.opacity(0.1)).frame(height: 1)
             HStack(spacing: 8) {
@@ -342,14 +395,21 @@ struct TimerPanel: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(timer.isActive ? Palette.orange : Palette.secondary)
                 if timer.isActive {
-                    CountdownText(timer: timer, size: 19)
+                    Button { model.selectExpanded(.timer) } label: {
+                        CountdownText(timer: timer, size: 19)
+                            .frame(height: 30)
+                    }
+                    .buttonStyle(IslandButtonStyle())
                     Spacer(minLength: 0)
                     chip(L("+1 min"), width: 62) { timer.add(minutes: 1) }
                     chip(symbol: timer.isRunning ? "pause.fill" : "play.fill") { timer.togglePause() }
                     chip(symbol: "xmark") { timer.cancel() }
                 } else {
                     ForEach(Self.presets, id: \.self) { minutes in
-                        chip("\(minutes)", width: nil) { timer.start(minutes: minutes) }
+                        chip("\(minutes)", width: nil) {
+                            timer.start(minutes: minutes)
+                            model.selectExpanded(.timer)
+                        }
                     }
                     Text(L("min"))
                         .font(.system(size: 12, weight: .medium))
@@ -366,10 +426,10 @@ struct TimerPanel: View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                .foregroundStyle(.white)
+                .foregroundStyle(model.showsTimerDetail ? Palette.orange : Color.white)
                 .frame(maxWidth: width ?? .infinity)
                 .frame(height: 26)
-                .background(Palette.chip, in: Capsule())
+                .background(model.showsTimerDetail ? Palette.orange.opacity(0.18) : Palette.chip, in: Capsule())
         }
         .buttonStyle(IslandButtonStyle())
     }
@@ -379,8 +439,8 @@ struct TimerPanel: View {
             Image(systemName: symbol)
                 .font(.system(size: 11, weight: .bold))
                 .foregroundStyle(.white)
-                .frame(width: 26, height: 26)
-                .background(Palette.chip, in: Circle())
+                .frame(width: model.showsTimerDetail ? 68 : 26, height: 26)
+                .background(Palette.chip, in: Capsule())
         }
         .buttonStyle(IslandButtonStyle())
     }

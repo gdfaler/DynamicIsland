@@ -10,6 +10,19 @@
 import AppKit
 import Combine
 
+/// Coordinates use the browser's top-left display space. If WebKit withholds
+/// screen coordinates, don't guess which of several displays is showing video.
+struct FullscreenVideo: Equatable {
+    var browserID = ""
+    var center: CGPoint?
+
+    func covers(_ display: CGRect, count: Int, foreground: String?) -> Bool {
+        guard !browserID.isEmpty, foreground == browserID else { return false }
+        if count == 1 { return true }
+        return center.map(display.contains) ?? false
+    }
+}
+
 struct Track: Equatable {
     var title: String
     var artist: String
@@ -22,6 +35,7 @@ struct Track: Equatable {
     /// A web player can be playing but waiting for frames. Keep its pause button
     /// and source priority, while holding the playhead at the last reported time.
     var isBuffering = false
+    var fullscreenVideo: FullscreenVideo?
     var isAdvancing: Bool { isPlaying && !isBuffering && rate > 0 }
     /// Artwork URL (Spotify, web) — stays empty when the artwork arrives as an image instead.
     var artworkURL: String = ""
@@ -51,12 +65,21 @@ enum PlaybackHint: Equatable {
     }
 }
 
+enum MediaGroup { case local, web, system }
+typealias WebPlayerAddress = (browser: Browser, window: Int, tab: Int, key: String)
+
 /// A single audio source: knows how to report the current track and control itself.
 protocol MediaSource: AnyObject {
     var id: String { get }
+    var group: MediaGroup { get }
+    var canPin: Bool { get }
+    var waitsForSeek: Bool { get }
+    func webAddress(for elementKey: String) -> WebPlayerAddress?
+    func verifyPlayback()
     var displayName: String { get }
     var icon: NSImage? { get }
     var track: Track? { get }
+    var fullscreenVideo: FullscreenVideo? { get }
     /// Whether forward/back buttons make sense (a web player has none).
     var canSkip: Bool { get }
     /// A hint when the source is enabled but something is missing (Automation not granted, etc.).
@@ -64,8 +87,7 @@ protocol MediaSource: AnyObject {
     /// The source calls this whenever its state changes.
     var onChange: (() -> Void)? { get set }
 
-    func start()
-    func stop()
+    func setRunning(_ on: Bool)
     func togglePlayPause()
     func next()
     func previous()
@@ -74,12 +96,22 @@ protocol MediaSource: AnyObject {
     func loadArtwork(for track: Track, completion: @escaping (NSImage?) -> Void)
 }
 
+extension MediaSource {
+    var canPin: Bool { true }
+    var waitsForSeek: Bool { false }
+    var fullscreenVideo: FullscreenVideo? { track?.fullscreenVideo }
+    func webAddress(for elementKey: String) -> WebPlayerAddress? { nil }
+    func verifyPlayback() {}
+}
+
 /// Gathers all the sources and shows the island the one that's currently in charge.
 final class NowPlaying: ObservableObject {
     /// How long a paused track stays visible in the collapsed island.
     private static let pauseLinger: TimeInterval = 30
 
     @Published private(set) var track: Track?
+    // A pinned audio source must not mask video in the foreground browser.
+    @Published private(set) var fullscreenVideos: [FullscreenVideo] = []
     /// Publish the player and playback state together, even for an identical track
     /// handed off to another app. Unknown experimental sources stay animation-only.
     @Published private(set) var audioPlayerID: String?
@@ -96,11 +128,16 @@ final class NowPlaying: ObservableObject {
     /// One delay per stall, shared by compact and expanded windows on all displays.
     @Published private(set) var bufferingStart: Date?
     private var pendingBuffering: DispatchWorkItem?
-    @Published private(set) var artwork: NSImage?
-    /// The artwork blurred beyond recognition — what the visualizer's bars are filled with.
-    @Published private(set) var backdrop: NSImage?
-    /// Equalizer bar color — the average color of the artwork.
-    @Published private(set) var accent = NSColor.white
+    /// A cover, its blurred fill and its fallback colour are one visual change.
+    private struct Cover {
+        var image: NSImage?
+        var backdrop: NSImage?
+        var accent: NSColor = .white
+    }
+    @Published private var cover = Cover()
+    var artwork: NSImage? { cover.image }
+    var backdrop: NSImage? { cover.backdrop }
+    var accent: NSColor { cover.accent }
     /// Whether to show the track in the collapsed island.
     @Published private(set) var isLive = false
     /// Name and icon of the app that's currently playing.
@@ -123,22 +160,20 @@ final class NowPlaying: ObservableObject {
     }
 
     // The experimental bridge spawns a process per action. Only send the final position there.
-    var supportsLiveSeek: Bool { active !== systemSource && (track?.duration ?? 0) > 0 }
+    var supportsLiveSeek: Bool { active?.group != .system && (track?.duration ?? 0) > 0 }
 
-    private let music = ScriptablePlayer(.music)
-    private let spotify = ScriptablePlayer(.spotify)
-    private let browsers = Browser.allCases.map { BrowserSource($0) }
+    private static func defaultSources() -> [MediaSource] {
+        [ScriptablePlayer(.music), ScriptablePlayer(.spotify)] + Browser.allCases.map { BrowserSource($0) }
+            + [MediaRemoteSource()]
+    }
+
     private let fetchArtwork: (URL, @escaping (NSImage?) -> Void) -> Void
-    /// EXPERIMENTAL: Now Playing from any app through the private MediaRemote framework (off by default).
-    private let systemSource = MediaRemoteSource()
-    private var sources: [MediaSource] = []
-
+    private let sources: [MediaSource]
     private var active: MediaSource?
-    var webAddress: (browser: Browser, window: Int, tab: Int, key: String)? {
-        guard let page = active as? BrowserSource,
-              let pos = page.location, let key = track?.elementKey, !key.isEmpty,
-              BrowserSource.validKey(key) == key, page.track?.elementKey == key else { return nil }
-        return (page.browser, pos.window, pos.tab, key)
+
+    var webAddress: WebPlayerAddress? {
+        guard let key = track?.elementKey, !key.isEmpty else { return nil }
+        return active?.webAddress(for: key)
     }
     private var lastActiveID: String?
     private let preferences: UserDefaults?
@@ -176,7 +211,9 @@ final class NowPlaying: ObservableObject {
     private var startedPlaying: [String: Date] = [:]
     private var wasPlaying: [String: Bool] = [:]
     /// What the current artwork was loaded for: source, track and URL (the URL may arrive after the title).
+    // The key deduplicates polls. Only the request ID distinguishes two visits to A in A → B → A.
     private var artworkKey: String?
+    private var artworkRequest: UUID?
     private var lingerEnd: DispatchWorkItem?
 
     /// `sources` and `fetchArtwork` are replaced only in tests.
@@ -184,7 +221,7 @@ final class NowPlaying: ObservableObject {
          fetchArtwork: @escaping (URL, @escaping (NSImage?) -> Void) -> Void = NowPlaying.download) {
         self.fetchArtwork = fetchArtwork
         self.preferences = preferences
-        sources = custom ?? [music, spotify] + browsers + [systemSource]
+        sources = custom ?? Self.defaultSources()
         if let id = preferences?.string(forKey: Self.pinKey), id != MediaRemoteSource.prefix,
            sources.contains(where: { $0.id == id }) || id.hasPrefix(MediaRemoteSource.prefix) {
             pinnedID = id
@@ -196,17 +233,22 @@ final class NowPlaying: ObservableObject {
 
     /// Enables the desired sources: local players and/or the web.
     func configure(localPlayers: Bool, web: Bool, anyApp: Bool = false) {
-        systemSource.setRunning(anyApp)
-        music.setRunning(localPlayers)
-        spotify.setRunning(localPlayers)
-        browsers.forEach { $0.setRunning(web) }
+        for source in sources {
+            switch source.group {
+            case .local: source.setRunning(localPlayers)
+            case .web: source.setRunning(web)
+            case .system: source.setRunning(anyApp)
+            }
+        }
         recompute()
     }
 
     // MARK: - Choosing the active source
 
     private func recompute(changed: MediaSource? = nil) {
-        if let lastActiveID, lastActiveID.hasPrefix(MediaRemoteSource.prefix), lastActiveID != active?.id {
+        let videos = sources.compactMap(\.fullscreenVideo)
+        if videos != fullscreenVideos { fullscreenVideos = videos }
+        if let lastActiveID, lastActiveID != active?.id {
             wasPlaying[lastActiveID] = nil
             startedPlaying[lastActiveID] = nil
         }
@@ -219,11 +261,11 @@ final class NowPlaying: ObservableObject {
         // The system-wide source mirrors what the dedicated sources already report (with better artwork and
         // controls) — it only counts when it has something they don't.
         let candidates = sources.filter { source in
-            guard source === systemSource, let title = source.track?.title else { return true }
-            return !sources.contains { $0 !== systemSource && $0.track?.title == title }
+            guard source.group == .system, let title = source.track?.title else { return true }
+            return !sources.contains { $0.group != .system && $0.track?.title == title }
         }
         let available = candidates.filter { $0.track != nil }
-        let ids = available.filter { ($0 as? MediaRemoteSource)?.canPin ?? true }.map(\.id)
+        let ids = available.filter(\.canPin).map(\.id)
         if playerIDs != ids { playerIDs = ids }
         let playing = available.filter { $0.track?.isPlaying == true }
         let chosen: MediaSource?
@@ -258,7 +300,7 @@ final class NowPlaying: ObservableObject {
         guard switched || (changed != nil && changed === chosen) else {
             // A new player can be the first indication that a native app
             // silently paused. Confirm the incumbent before keeping it.
-            if newlyPlaying, !pinActive { (chosen as? ScriptablePlayer)?.verifyPlayback() }
+            if newlyPlaying, !pinActive { chosen?.verifyPlayback() }
             return
         }
         let shown = chosen?.track
@@ -266,10 +308,14 @@ final class NowPlaying: ObservableObject {
         if let shown, let chosen { key = [chosen.id, shown.id, shown.artworkURL].joined(separator: "\u{2}") }
         if key != artworkKey {
             artworkKey = key
+            artworkRequest = nil
             if switched, artwork != nil { setArtwork(nil) }
             if let shown, let chosen {
+                let request = UUID()
+                artworkRequest = request
                 let apply: (NSImage?) -> Void = { [weak self] image in
-                    guard let self, self.artworkKey == key else { return }
+                    guard let self, self.artworkRequest == request else { return }
+                    // Music may retry with an image after an initial nil for this same request.
                     self.setArtwork(image)
                 }
                 if let url = URL(string: shown.artworkURL), !shown.artworkURL.isEmpty {
@@ -316,6 +362,7 @@ final class NowPlaying: ObservableObject {
         guard let new else {
             if artwork != nil { setArtwork(nil) }
             artworkKey = nil
+            artworkRequest = nil
             if isLive { isLive = false }
             return
         }
@@ -331,9 +378,9 @@ final class NowPlaying: ObservableObject {
     }
 
     func setArtwork(_ image: NSImage?) {
-        artwork = image
-        backdrop = image.flatMap(BlurredArtwork.make)
-        accent = image.flatMap(Self.accentColor) ?? .white
+        guard image != nil || cover.image != nil else { return }
+        cover = Cover(image: image, backdrop: image.flatMap(BlurredArtwork.make),
+                      accent: image.flatMap(Self.accentColor) ?? .white)
     }
 
     static func download(_ url: URL, completion: @escaping (NSImage?) -> Void) {
@@ -364,7 +411,7 @@ final class NowPlaying: ObservableObject {
         let position = min(max(position, 0), current.duration)
         current.elapsed = position
         // Do not count time spent waiting for a web seek to be confirmed.
-        if active is BrowserSource { current.isBuffering = true }
+        if active.waitsForSeek { current.isBuffering = true }
         current.stamp = Date()
         present(current, resetBuffering: true)
         active.seek(to: position)

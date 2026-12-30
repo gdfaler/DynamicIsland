@@ -1,6 +1,13 @@
 import Foundation
 import CoreAudio
 
+/// Hardware mute and a zero output level describe the same visual state.
+struct OutputVolume: Equatable {
+    let level: Float32
+    let muted: Bool
+    var silent: Bool { muted || level <= 0 }
+}
+
 /// Watches the volume and output-device changes (headphones or a speaker plugged in).
 /// CoreAudio reports the changes itself; no permission is needed for this.
 final class AudioMonitor {
@@ -67,14 +74,18 @@ final class AudioMonitor {
 
     let devices = AirPodsMonitor()
     var onOutputChange: (() -> Void)?
-    var onVolume: ((IslandAlert.Kind) -> Void)?
+    var onSilenceChange: ((Bool) -> Void)?
 
     private let system = AudioObjectID(kAudioObjectSystemObject)
     private var device = AudioObjectID(kAudioObjectUnknown)
     private var attached: Set<AudioObjectID> = []
-    private var last: (level: Float32, muted: Bool)?
-    /// When the device changes the volume "changes" on its own — don't show that event.
-    private var quietUntil = Date.distantPast
+    private(set) var silent = false
+
+    private func setSilent(_ value: Bool) {
+        guard value != silent else { return }
+        silent = value
+        onSilenceChange?(value)
+    }
 
     func start() {
         var address = Self.address(kAudioHardwarePropertyDefaultOutputDevice)
@@ -89,11 +100,16 @@ final class AudioMonitor {
 
     private func attach(announce: Bool) {
         let current = Self.currentOutput
-        guard current != kAudioObjectUnknown, current != device else { return }
+        guard current != device else { return }
+        if current == kAudioObjectUnknown {
+            device = current
+            setSilent(false)
+            return
+        }
         device = current
         // Listeners on previous devices aren't removed — their events are filtered out by comparing to the current device.
         if attached.insert(current).inserted {
-            for selector in [Self.mainVolume, kAudioDevicePropertyMute] {
+            for selector in [Self.mainVolume, kAudioDevicePropertyVolumeScalar, kAudioDevicePropertyMute] {
                 var address = Self.address(selector, scope: kAudioDevicePropertyScopeOutput)
                 guard AudioObjectHasProperty(current, &address) else { continue }
                 AudioObjectAddPropertyListenerBlock(current, &address, .main) { [weak self] _, _ in
@@ -101,9 +117,8 @@ final class AudioMonitor {
                 }
             }
         }
-        last = volume()
+        setSilent(volume().silent)
         guard announce else { return }
-        quietUntil = Date().addingTimeInterval(1)
         let title = Self.name(of: current)
         onOutputChange?()
         devices.selected(Output(id: current, uid: Self.string(current, kAudioDevicePropertyDeviceUID) ?? "",
@@ -113,17 +128,17 @@ final class AudioMonitor {
 
     private func volumeChanged(on source: AudioObjectID) {
         guard source == device else { return }
-        let new = volume()
-        guard new.level != last?.level || new.muted != last?.muted else { return }
-        last = new
-        guard Date() > quietUntil else { return }
-        onVolume?(.volume(level: Double(new.level), muted: new.muted || new.level == 0))
+        setSilent(volume().silent)
     }
 
-    private func volume() -> (level: Float32, muted: Bool) {
-        let level = Self.read(device, Self.address(Self.mainVolume, scope: kAudioDevicePropertyScopeOutput), Float32(0))
-        let muted = Self.read(device, Self.address(kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput), UInt32(0))
-        return (level, muted != 0)
+    private func volume() -> OutputVolume {
+        let scope = kAudioDevicePropertyScopeOutput
+        // Fixed-level outputs (for example HDMI) may have no volume property.
+        // An unavailable reading must never be interpreted as silence.
+        let main = Self.read(device, Self.address(Self.mainVolume, scope: scope), Float32.nan)
+        let level = main.isFinite ? main : Self.read(device, Self.address(kAudioDevicePropertyVolumeScalar, scope: scope), Float32(1))
+        let muted = Self.read(device, Self.address(kAudioDevicePropertyMute, scope: scope), UInt32(0))
+        return OutputVolume(level: level, muted: muted != 0)
     }
 
     private static func string(_ device: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {

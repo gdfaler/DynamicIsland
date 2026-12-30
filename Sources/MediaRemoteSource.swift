@@ -9,6 +9,7 @@
 import AppKit
 
 final class MediaRemoteSource: MediaSource {
+    let group = MediaGroup.system
     // One system session can represent different apps. Never pin the session itself.
     static let prefix = "system.mediaremote:"
     var id: String { Self.prefix + (sourceBundle ?? "") }

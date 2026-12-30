@@ -92,6 +92,8 @@
 "Couldn't save the download." = "Не удалось сохранить загрузку.";
 "The download doesn't match its published checksum, so it was discarded." = "Загрузка не совпала с опубликованной контрольной суммой и была удалена.";
 "Couldn't unpack the download." = "Не удалось распаковать загрузку.";
+"An earlier update is still in progress or needs recovery. Check the update log before trying again." = "Предыдущее обновление ещё идёт или требует восстановления. Перед повторной попыткой проверьте журнал обновлений.";
+"Couldn't verify the signing certificates. The installed app was left unchanged." = "Не удалось проверить сертификаты подписи. Установленная версия осталась без изменений.";
 "The download isn't the expected version of DynamicIsland." = "Загруженный файл — не та версия DynamicIsland, которую ждали.";
 "The downloaded app's signature is damaged." = "Подпись загруженного приложения повреждена.";
 "Couldn't prepare the installer." = "Не удалось подготовить установщик.";
@@ -167,7 +169,7 @@
 "The bars animate in the artwork’s colors without capturing the screen or audio." = "Полоски двигаются в цветах обложки. Остров не захватывает экран и звук.";
 "Now Playing from any app" = "Плееры из других приложений";
 "Uses a private macOS interface and may stop working after a system update." = "Использует закрытый интерфейс macOS. После обновления системы эта функция может перестать работать.";
-"Volume changes" = "Изменение громкости";
+"Show dots when muted" = "Точки при выключенном звуке";
 "Drag files between apps using the island." = "Перетаскивайте файлы между приложениями через остров.";
 "Checks GitHub for a new version every 12 hours." = "Проверяет наличие новой версии на GitHub каждые 12 часов.";
 "These choices apply to this display only. Enable the corresponding features in Music and Activities." = "Эти настройки действуют только для выбранного экрана. Сами функции включаются в разделах «Музыка» и «События».";
@@ -176,3 +178,21 @@
 "Capture player audio if needed" = "Захватывать звук, если нет данных о частотах";
 "Only for the selected player. All tabs of the selected browser may be heard. Some apps may hide sensitive content." = "Только у выбранного плеера. В браузере может учитываться звук всех вкладок. Некоторые приложения могут скрывать конфиденциальные данные.";
 "YouTube and Yandex Music can send levels directly in Safari and Chrome. Yandex Music in Safari may use up to 8 MB extra per track." = "В Safari и Chrome YouTube и Яндекс Музыка могут передавать частоты напрямую. В Safari для Яндекс Музыки может потребоваться до 8 МБ на трек.";
+"Paused" = "На паузе";
+"Replay charging animation" = "Повторить анимацию зарядки";
+
+"Hide during fullscreen video" = "Скрывать при полноэкранном видео";
+"Move the pointer to the top center to reveal the island in a browser." = "Чтобы вернуть остров поверх видео в браузере, подведи курсор к центру верхнего края экрана.";
+
+"Quick tour" = "Знакомство с островом";
+"Try the island" = "Попробуйте остров";
+"Click the island to expand it. Right-click the real island to open its menu." = "Нажмите на остров, чтобы раскрыть его. Правый клик по острову вверху экрана откроет меню.";
+"Choose sources" = "Выберите источники";
+"After you save, macOS may ask to control selected players or access Downloads." = "После сохранения macOS может запросить доступ к выбранным плеерам или папке «Загрузки».";
+"Web players need JavaScript from Apple Events enabled in the browser." = "Для веб-плееров разрешите в браузере JavaScript из событий Apple.";
+"Direct levels only" = "Только частоты от веб-плеера";
+"Direct levels or player audio" = "Частоты или захват звука плеера";
+"Back" = "Назад";
+"Continue" = "Далее";
+"Save choices" = "Сохранить";
+"Skip" = "Пропустить";

@@ -1,7 +1,8 @@
 import AppKit
+import Combine
 
 /// Looks for a newer release on GitHub (the public Releases API; nothing is sent but the request itself) and tells
-/// the island when there is one. It never downloads or installs anything: the island opens the release page.
+/// the island when there is one. It never downloads or installs anything.
 final class UpdateChecker {
     static let repository = "gdfaler/DynamicIsland"
     private static let interval: TimeInterval = 12 * 3600
@@ -21,58 +22,92 @@ final class UpdateChecker {
     /// Called on the main thread when the island should announce a release: the first time, and then once a day
     /// until the user has opened the release page.
     var onNewVersion: ((Release) -> Void)?
-    /// A release the user hasn't opened yet — what the persistent signs (badge, chip) show. Called on change.
-    var onPendingChange: ((Release?) -> Void)?
-    var pending: Release? {
-        guard let available, defaults.string(forKey: "updateAcknowledged") != available.version else { return nil }
-        return available
-    }
+    /// Replay the current chip to new windows, without replaying the one-shot alert.
+    @Published private(set) var pending: Release?
     private static let reminder: TimeInterval = 24 * 3600
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+    private let session: URLSession
     private var timer: Timer?
+    private var automaticTask: URLSessionDataTask?
+    private var automaticGeneration = 0
+    private var checkingManually = false
+
+    init(defaults: UserDefaults = .standard, session: URLSession = .shared) {
+        self.defaults = defaults
+        self.session = session
+    }
+
+    deinit { stop() }
 
     /// ISLAND_VERSION_OVERRIDE lets a test pretend to be an older version.
     static var currentVersion: String {
-        ProcessInfo.processInfo.environment["ISLAND_VERSION_OVERRIDE"] ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+        #if ISLAND_PREVIEW
+        if let version = ProcessInfo.processInfo.environment["ISLAND_VERSION_OVERRIDE"] { return version }
+        #endif
+        return Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
     }
 
     /// Checks shortly after launch and then twice a day, but never more often than the interval.
-    func start() {
+    func start(after delay: TimeInterval = 10) {
         guard timer == nil else { return }
-        let timer = Timer(timeInterval: 3600, repeats: true) { [weak self] _ in self?.checkIfDue() }
-        timer.tolerance = 300
-        RunLoop.main.add(timer, forMode: .common)
+        // A single timer owns the delayed first check and the hourly due check.
+        let timer = Timer(fire: Date().addingTimeInterval(delay), interval: 3600, repeats: true) { [weak self] timer in
+            timer.tolerance = 300
+            self?.checkIfDue()
+        }
         self.timer = timer
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.checkIfDue() }
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     func stop() {
         timer?.invalidate()
         timer = nil
+        cancelAutomaticCheck()
+    }
+
+    private func cancelAutomaticCheck() {
+        guard let task = automaticTask else { return }
+        automaticGeneration &+= 1
+        automaticTask = nil
+        task.cancel()
     }
 
     private func checkIfDue() {
+        guard timer != nil, automaticTask == nil, !checkingManually else { return }
         let last = defaults.object(forKey: "updateLastCheck") as? Date ?? .distantPast
         guard Date().timeIntervalSince(last) >= Self.interval else { return }
         check(userInitiated: false) { _ in }
     }
 
-    /// `userInitiated` checks always report the result (to the completion), and tell the island even about a version
-    /// the user was already told about.
+    /// Menu and Settings share one manual check, including its result dialog.
+    /// Repeated clicks while it is in flight do not start another request or callback.
     func check(userInitiated: Bool, completion: @escaping (Result<Release?, Error>) -> Void) {
-        guard let url = URL(string: "https://api.github.com/repos/\(Self.repository)/releases/latest") else { return }
+        guard !checkingManually, let url = URL(string: "https://api.github.com/repos/\(Self.repository)/releases/latest") else { return }
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("DynamicIsland/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+        if userInitiated {
+            cancelAutomaticCheck()
+            checkingManually = true
+        }
+        let generation = automaticGeneration
+        let task = session.dataTask(with: request) { [weak self] data, response, error in
             let result = Self.interpret(data: data, response: response, error: error, current: Self.currentVersion)
             DispatchQueue.main.async {
                 guard let self else { return }
-                if case .failure = result {} else { self.defaults.set(Date(), forKey: "updateLastCheck") }
+                defer { if userInitiated { self.checkingManually = false } }
+                if !userInitiated {
+                    // Cancellation can race a response already queued on main.
+                    guard self.automaticGeneration == generation else { return }
+                    self.automaticTask = nil
+                }
                 if case .success(let release) = result {
+                    self.defaults.set(Date(), forKey: "updateLastCheck")
                     self.available = release
-                    self.onPendingChange?(self.pending)
+                    self.pending = release.flatMap { release in
+                        self.defaults.string(forKey: "updateAcknowledged") == release.version ? nil : release
+                    }
                     if let release {
                         let lastAlert = self.defaults.object(forKey: "updateLastAlert") as? Date ?? .distantPast
                         let due = self.pending != nil && Date().timeIntervalSince(lastAlert) >= Self.reminder
@@ -84,13 +119,15 @@ final class UpdateChecker {
                 }
                 completion(result)
             }
-        }.resume()
+        }
+        if !userInitiated { automaticTask = task }
+        task.resume()
     }
 
     /// Counts the news as seen: the badge and the reminders stop.
     func acknowledge() {
         if let available { defaults.set(available.version, forKey: "updateAcknowledged") }
-        onPendingChange?(pending)
+        pending = nil
     }
 
     /// Opens the release page (which also counts the news as seen).

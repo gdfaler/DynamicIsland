@@ -11,6 +11,7 @@ final class PowerMonitor: ObservableObject {
     @Published private(set) var isPluggedIn = false
     @Published private(set) var hasBattery = false
 
+    var onConnect: (() -> Void)?
     var onAlert: ((IslandAlert.Kind) -> Void)?
     private var source: CFRunLoopSource?
 
@@ -41,7 +42,7 @@ final class PowerMonitor: ObservableObject {
             if !hasBattery { hasBattery = true }
             guard announce else { return }
             if plugged && !wasPlugged {
-                onAlert?(.charging(percent: level))
+                onConnect?()
             } else if !plugged, Self.lowLevels.contains(where: { oldLevel > $0 && level <= $0 }) {
                 onAlert?(.lowBattery(percent: level))
             }

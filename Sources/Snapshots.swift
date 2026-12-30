@@ -28,11 +28,19 @@ enum Snapshots {
             ("04-timer", { model.media.present(nil) }),
             ("05-charging", {
                 model.timer.cancel()
-                model.show(.charging(percent: 67))
+                model.connectedToPower()
             }),
             ("06-low-battery", { model.show(.lowBattery(percent: 10)) }),
-            ("07-volume", { model.show(.volume(level: 0.6, muted: false)) }),
-            ("08-device", { model.show(.device(name: "Headphones", symbol: "headphones")) }),
+            ("07-volume", {
+                model.swipe(.up)
+                model.media.present(track)
+                model.setOutputSilent(true)
+            }),
+            ("08-device", {
+                model.setOutputSilent(false)
+                model.media.present(nil)
+                model.show(.device(name: "Headphones", symbol: "headphones"))
+            }),
             ("08-airpods", { model.show(airPodsSample) }),
             ("09-timer-done", { model.show(.timerDone) }),
             ("10-expanded-music", {
@@ -117,7 +125,8 @@ enum Snapshots {
         func step() {
             guard let (name, action) = steps.popFirst() else { return NSApp.terminate(nil) }
             action()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) {
+            let delay = name == "05-charging" ? 0.38 : 1.1
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 capture(panel, to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
                 step()
             }

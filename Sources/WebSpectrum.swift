@@ -31,6 +31,8 @@ enum WebSpectrum {
             if \(siteCheck) then
                 try
                     \(browser.run(load))
+                on error number errNum
+                    if errNum is -1712 then error number errNum
                 end try
                 set r to (\(browser.run(read)))
             else

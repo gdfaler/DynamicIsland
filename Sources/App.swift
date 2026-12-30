@@ -3,12 +3,12 @@
 //  At rest the island hides behind the camera cutout. When there is something to show, it stretches sideways:
 //    • a track playing in Music — artwork on the left, equalizer on the right;
 //    • a running timer — the remaining time;
-//    • charger plugged in, battery low, volume or output device changed — a brief alert.
+//    • power and mute feedback, low battery and output device alerts.
 //  Hovering the cursor (or clicking) expands the island into a panel with the player, clock and timer.
 //  Settings live in the menu bar icon or the right-click menu on the island.
 //
 //  Build:  ./build.sh   (requires Command Line Tools: xcode-select --install)
-//  Needs no permissions up front, except one: on the first track macOS asks whether it may control Music.
+//  On first run the tour lets people choose media sources before the system asks for access.
 
 import AppKit
 import Combine
@@ -43,14 +43,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
     private var controller: IslandController?
     private var statusItem: NSStatusItem?
-    private var settingsWatch: AnyCancellable?
+    private var subscriptions: Set<AnyCancellable> = []
     private var visualizerWatch: VisualizerRouter?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         menu.delegate = self
-        let controller = IslandController(settings: settings, menu: menu) { [self] in
-            let model = IslandModel(settings: settings, media: media, power: power, timer: timer,
-                                    downloads: downloads, codex: codex, meter: meter, shelf: shelf)
+        let activities = IslandActivities(settings: settings, media: media, timer: timer,
+                                          downloads: downloads, codex: codex, shelf: shelf)
+        let controller = IslandController(settings: settings, menu: menu) { [weak self, power, meter, audio, updates] in
+            let model = IslandModel(activities: activities, power: power, meter: meter, updates: updates)
+            model.setOutputSilent(audio.silent)
             model.openUpdate = { [weak self] in self?.installUpdate() }
             return model
         }
@@ -65,30 +67,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
+        // Read only stored preferences. Registered defaults also exist on a clean install.
+        let firstRun = Bundle.main.bundleIdentifier.map {
+            WelcomeChoices.prepare(settings, domain: UserDefaults.standard.persistentDomain(forName: $0) ?? [:])
+        } ?? false
+
         timer.onFinish = { [weak self] in self?.controller?.show(.timerDone) }
         downloads.onFinish = { [weak self] name in self?.controller?.show(.downloaded(name: name)) }
+        power.onConnect = { [weak controller] in controller?.connectedToPower() }
         power.onAlert = { [weak self] kind in
             guard let self, self.settings.power else { return }
             self.controller?.show(kind)
         }
         audio.onOutputChange = { [weak self] in self?.meter.outputChanged() }
-        audio.onVolume = { [weak self] kind in
-            guard let self, self.settings.volume else { return }
-            self.controller?.show(kind)
-        }
+        audio.onSilenceChange = { [weak controller] silent in controller?.setOutputSilent(silent) }
         audio.devices.enabled = settings.devices
         audio.devices.currentAlert = { [weak controller] in controller?.primary?.model.alert?.kind }
         audio.devices.onAlert = { [weak self] kind in
             guard let self, self.settings.devices else { return }
             self.controller?.show(kind)
         }
+        media.$fullscreenVideos.sink { [weak controller] videos in
+            controller?.setFullscreenVideos(videos)
+        }.store(in: &subscriptions)
         visualizerWatch = VisualizerRouter(media, meter, settings)
         power.start()
         audio.start()
-        updates.onPendingChange = { [weak self] release in
-            self?.controller?.setPendingUpdate(release?.version)
-            self?.updateBadge(release != nil)
-        }
+        updates.$pending.map { $0 != nil }.removeDuplicates().sink { [weak self] in
+            self?.updateBadge($0)
+        }.store(in: &subscriptions)
         installer.onPhase = { [weak self] phase in
             guard let self else { return }
             switch phase {
@@ -108,26 +115,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         updates.onNewVersion = { [weak self] release in
             self?.controller?.show(.update(version: release.version))
+            #if ISLAND_PREVIEW
             if ProcessInfo.processInfo.environment["ISLAND_TEST_AUTO_INSTALL"] != nil { self?.installUpdate() }
+            #endif
         }
 
         if ProcessInfo.processInfo.environment["ISLAND_OPEN_SETTINGS"] != nil { openSettings() }
 
         applySettings()
-        settingsWatch = settings.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
+        // Invalidate the subscription at the toggle, before queued progress can reach the main run loop.
+        settings.$downloads.removeDuplicates().sink { [downloads] enabled in
+            downloads.setEnabled(enabled)
+        }.store(in: &subscriptions)
+        settings.$updateCheck.removeDuplicates().sink { [updates] enabled in
+            enabled ? updates.start() : updates.stop()
+        }.store(in: &subscriptions)
+        settings.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
             self?.applySettings()
-        }
+        }.store(in: &subscriptions)
+        if firstRun { settingsWindow.showWelcome(settings: settings) }
     }
 
     private func applySettings() {
         media.configure(localPlayers: settings.music, web: settings.web, anyApp: settings.anyApp)
         audio.devices.enabled = settings.devices
-        downloads.setEnabled(settings.downloads)
         if !settings.fileShelf, !shelf.files.isEmpty { shelf.remove(shelf.files) }
         codex.showPermissionRequests = settings.codexPermissionAlerts
         codex.setEnabled(settings.codex)
         controller?.place()
-        settings.updateCheck ? updates.start() : updates.stop()
 
         if settings.menuBarIcon, statusItem == nil {
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -150,6 +165,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let preferences = NSMenuItem(title: L("Settings…"), action: #selector(openSettings), keyEquivalent: ",")
         preferences.target = self
         menu.addItem(preferences)
+        #if ISLAND_PREVIEW
+        let charging = NSMenuItem(title: L("Replay charging animation"), action: #selector(previewCharge), keyEquivalent: "")
+        charging.target = self
+        menu.addItem(charging)
+        #endif
         let update: NSMenuItem
         if let release = updates.available {
             update = NSMenuItem(title: String(format: L("Update available: v%@ — install…"), release.version),
@@ -182,6 +202,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         badge?.isHidden = !on
     }
 
+    #if ISLAND_PREVIEW
+    @objc private func previewCharge() { controller?.previewCharge() }
+    #endif
+
     @objc private func openSettings() {
         settingsWindow.show(settings: settings, checkForUpdates: { [weak self] in self?.checkForUpdates() },
                             replayAirPods: { [weak self] in
@@ -197,11 +221,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let reason = SelfUpdater.blocker(for: release) {
             return offerReleasePage(title: String(format: L("DynamicIsland v%@ is available"), release.version), detail: reason)
         }
-        // Test hook: install without asking (used to try the whole update on a copy of the app).
+        #if ISLAND_PREVIEW
+        // Only a test build can run the installation exercise without a dialog.
         if ProcessInfo.processInfo.environment["ISLAND_TEST_AUTO_INSTALL"] != nil {
             lastShownPercent = -1
             return installer.install(release)
         }
+        #endif
         let alert = NSAlert()
         alert.messageText = String(format: L("Install DynamicIsland v%@?"), release.version)
         alert.informativeText = L("The update is downloaded from GitHub, checked against its published checksum and replaces this copy; the app then restarts. Your settings are kept. macOS may ask for some permissions again.")

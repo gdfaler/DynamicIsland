@@ -15,7 +15,9 @@ The default playback sources use documented interfaces. The optional [Now Playin
 
 ## Updating in place
 
-Releases use a self-signed certificate and have no Apple notarization. When you confirm an update, the app checks the downloaded archive against the SHA-256 digest published by GitHub. It verifies the bundle identifier, version and code signature, and checks that the signing certificate matches the installed copy when that copy has a certificate. The updater keeps the previous copy until the new one starts successfully.
+Releases use a self-signed certificate and have no Apple notarization. When you confirm an update, the app checks the downloaded archive against the SHA-256 digest published by GitHub. It verifies the bundle identifier, executable, version and code signature. Security.framework reads the signing identity of both copies. An unreadable identity stops the update. A certificate-signed installation requires the same leaf certificate on the replacement. Only an explicitly identified legacy ad-hoc installation can migrate without a previous certificate.
+
+The installer reserves the destination, compares the staged executable and Info.plist with the verified download, and checks the staged signature. It checks the process using the installed executable before and after the startup interval. Another preview can stay open. The installer retains the previous copy if launch is uncertain. See [update recovery](docs/guide.md#updates).
 
 ## Reporting a vulnerability
 

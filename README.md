@@ -14,7 +14,8 @@ Play music, set a timer and switch audio outputs from the top of your Mac displa
 
 1. Download the `.dmg` from the [latest release](https://github.com/gdfaler/DynamicIsland/releases/latest).
 2. Drag **DynamicIsland** to **Applications** and open it. Look for the icon in the menu bar.
-3. Start a track and hover over the island. Right-click the island and choose **Settings…**. Under **General → Language**, choose English, Russian or the system language.
+3. If the quick tour opens, turn on **Music and Spotify** or **Web players** and click **Save choices**. You can also enable players later in **Settings → Music**.
+4. Start a track and hover over the island. Right-click the island and choose **Settings…**. Under **General → Language**, choose English, Russian or the system language.
 
 The app is self-signed. Apple has not notarized it. If macOS blocks the first launch, review the [security notes](SECURITY.md) and [Apple’s guidance](https://support.apple.com/en-us/102445).
 
@@ -31,7 +32,7 @@ brew install --cask dynamicisland
 
 </details>
 
-To [build from source](CONTRIBUTING.md#build-and-run), install Apple's Command Line Tools. The build closes a running copy of DynamicIsland and creates a local signing identity on first use.
+To [build from source](CONTRIBUTING.md#build-and-run), install Apple's Command Line Tools. Quit the app built in this checkout before rebuilding. The build leaves other copies running and creates a local signing identity on first use.
 
 ## Features
 
@@ -48,7 +49,7 @@ To [build from source](CONTRIBUTING.md#build-and-run), install Apple's Command L
 - **Displays.** Choose one display, all displays or the one under the cursor. Adjust size, hover and activities per display.
 - **Menu bar.** Approach from either side to reveal covered items. Approach from below to open the island.
 
-[Explore the controls and screenshots](docs/guide.md) · [See what changed](CHANGELOG.md)
+[Explore the controls and screenshots](docs/guide.md) · [See what changed](CHANGELOG.md) · [Architecture](docs/architecture.md)
 
 ## Permissions
 

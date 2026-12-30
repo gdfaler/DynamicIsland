@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.7.0
+
+### Player and island
+
+- Choose music sources, download progress and visualizer behavior in a quick tour on first launch. Existing installations keep their settings.
+- Hide the island during fullscreen browser video. Move the pointer to the top center to bring it back.
+- See artwork respond to the pointer and change focus between tracks. The visualizer grows from the center and turns into five gray dots on mute.
+- Seek without haptic ticks and get a brief green glint when power connects. The macOS indicator handles ordinary volume changes.
+- Reduce unnecessary redraws on inactive displays and keep the selected activity consistent across screens.
+
+### Reliability
+
+- Keep the current cover and visualizer colors when returning to a track while its previous artwork request is still pending.
+- Discard late file names and completion alerts when download progress is turned off, including quick off/on changes.
+- Show one result for repeated manual update checks. Stop before installation if signing information cannot be read.
+- Check the actual replacement during launch, leave other previews running and keep a backup if the result is uncertain.
+
 ## 1.6.0
 
 - Pick a player from the expanded island or leave it on **Automatic**. Switching from Spotify to a browser now updates the controls and the visualizer together.
