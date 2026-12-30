@@ -14,7 +14,7 @@ Play music, set a timer and switch audio outputs from the top of your Mac displa
 
 1. Download the `.dmg` from the [latest release](https://github.com/gdfaler/DynamicIsland/releases/latest).
 2. Drag **DynamicIsland** to **Applications** and open it. Look for the icon in the menu bar.
-3. Start a track and hover over the island. Right-click the island and choose **Settings…**. Under **General → Language**, choose English, Русский or the system language.
+3. Start a track and hover over the island. Right-click the island and choose **Settings…**. Under **General → Language**, choose English, Russian or the system language.
 
 The app is self-signed. Apple has not notarized it. If macOS blocks the first launch, review the [security notes](SECURITY.md) and [Apple’s guidance](https://support.apple.com/en-us/102445).
 
