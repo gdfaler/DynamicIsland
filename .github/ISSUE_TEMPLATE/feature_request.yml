@@ -1,16 +1,30 @@
 name: Feature request
-description: Suggest an idea
+description: Describe something you would like to do from the island.
 labels: [enhancement]
 body:
-  - type: textarea
-    id: idea
+  - type: markdown
     attributes:
-      label: What would you like?
-      description: Describe the idea and the problem it solves.
+      value: |
+        English and Russian are welcome. This form is public. Remove private details from screenshots and logs.
+        For a possible vulnerability, [follow the private reporting instructions](https://github.com/gdfaler/DynamicIsland/blob/main/SECURITY.md#reporting-a-vulnerability).
+  - type: textarea
+    id: goal
+    attributes:
+      label: What are you trying to do?
+      description: Tell us when this comes up and how you handle it today.
+      placeholder: I switch between headphones and speakers several times during a call.
     validations:
       required: true
   - type: textarea
-    id: permissions
+    id: idea
     attributes:
-      label: Permissions or private APIs involved?
-      description: If you know the feature needs a new permission or a private API, say so.
+      label: How should the island respond?
+      description: Walk us through the interaction. A quick sketch is welcome.
+      placeholder: I’d like to switch back to the previous output with a single click.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else to consider?
+      description: Mention any specific apps, displays, accessibility needs or additional permissions that matter.
